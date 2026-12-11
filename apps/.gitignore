@@ -35,3 +35,14 @@ etc-hosts.txt
 
 # Backups pulled locally
 backups/
+
+# Agent / assistant files — never publish
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+.claude/
+.opencode/
+.serena/
+.codegraph/
+.headroom/
+.playwright-mcp/
