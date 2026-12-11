@@ -1,0 +1,72 @@
+---
+# =============================================================================
+# Step 1a: Point ingress hostnames at the in-cluster load balancer
+#
+# The cluster has no hairpin NAT: pods resolving *.example.com get the
+# public WAN address, which is unreachable from inside the cluster. That breaks
+# every in-cluster client that talks to an ingress (GitLab Runner verifying
+# itself, Trivy DB mirror, webhooks, etc.).
+#
+# We fix it in CoreDNS with a `hosts` block that maps all ingress hostnames to
+# the MetalLB address of the Traefik service, falling through to the upstream
+# resolver for everything else.
+# =============================================================================
+
+- name: "coredns | Load vars"
+  ansible.builtin.include_vars: dns.yml
+
+- name: "coredns | Render Corefile"
+  ansible.builtin.set_fact:
+    _coredns_corefile: "{{ lookup('template', 'Corefile.j2') }}"
+
+- name: "coredns | Read current Corefile"
+  kubernetes.core.k8s_info:
+    api_version: v1
+    kind: ConfigMap
+    name: coredns
+    namespace: kube-system
+    kubeconfig: "{{ kubeconfig_path }}"
+  register: _coredns_cm
+
+- name: "coredns | Apply Corefile"
+  kubernetes.core.k8s:
+    state: patched
+    api_version: v1
+    kind: ConfigMap
+    name: coredns
+    namespace: kube-system
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      data:
+        Corefile: "{{ _coredns_corefile }}"
+  when: (_coredns_cm.resources[0].data.Corefile | default('')) != _coredns_corefile
+  register: _coredns_applied
+
+- name: "coredns | Restart CoreDNS"
+  kubernetes.core.k8s:
+    state: patched
+    api_version: apps/v1
+    kind: Deployment
+    name: coredns
+    namespace: kube-system
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      spec:
+        template:
+          metadata:
+            annotations:
+              kubectl.kubernetes.io/restartedAt: "{{ now(utc=true, fmt='%Y-%m-%dT%H:%M:%SZ') }}"
+  when: _coredns_applied is changed
+
+- name: "coredns | Wait for rollout"
+  kubernetes.core.k8s_info:
+    api_version: apps/v1
+    kind: Deployment
+    name: coredns
+    namespace: kube-system
+    kubeconfig: "{{ kubeconfig_path }}"
+  register: _coredns_deploy
+  until: (_coredns_deploy.resources[0].status.readyReplicas | default(0)) >= 1
+  retries: 30
+  delay: 5
+  when: _coredns_applied is changed

@@ -1,0 +1,83 @@
+---
+# =============================================================================
+# Cap the systemd journal on the cluster nodes
+#
+# Why: journald's built-in ceiling is 10% of the filesystem, capped at 4 GiB
+# (`systemd-journald` defaults). On the worker nodes the filesystem is only
+# 77 GiB and it is shared with containerd's image cache and every Longhorn
+# replica on that node. On 2026-12-10 each worker carried a 4.0 GiB journal
+# (84% of the disk used, kubelet evicting pods at imagefs.available < 15%).
+# Vacuuming freed 3.5 GiB per node, but nothing stopped it from growing back:
+# the dmesg ring fills while pods are being evicted, i.e. exactly when there is
+# no space left.
+#
+# 1 GiB is plenty for `journalctl -u kubelet --since ...` style forensics and
+# leaves the growth bounded on every role: 77 GiB workers, 40 GiB masters,
+# 242 GiB storage. Persistent logging stays enabled (Storage=auto) — only the
+# ceiling changes.
+#
+# Usage (from the ansible/ directory):
+#   ansible-playbook playbooks/node_journald.yml
+#   ansible-playbook playbooks/node_journald.yml -l k8s_worker
+#
+# NOTE (2026-12-10): the inventory points at /tmp/ansible_ssh_key_28532, which
+# no longer exists, so this playbook could not be executed against the nodes.
+# The same drop-in was written through a privileged hostPath pod, so the nodes
+# are configured; re-running this playbook once the SSH key is restored will
+# report changed=0 and keep the state under IaC.
+# =============================================================================
+
+- name: Cap the systemd journal size
+  hosts: k8s_cluster
+  become: true
+  gather_facts: false
+
+  vars:
+    journald_system_max_use: "1G"
+    # Keep at least this much free no matter what the journal wants to keep.
+    journald_system_keep_free: "2G"
+
+  tasks:
+    - name: Ensure the journald drop-in directory exists
+      ansible.builtin.file:
+        path: /etc/systemd/journald.conf.d
+        state: directory
+        mode: "0755"
+
+    - name: Configure the journal ceiling
+      ansible.builtin.copy:
+        dest: /etc/systemd/journald.conf.d/90-size.conf
+        mode: "0644"
+        content: |
+          # Managed by ansible/playbooks/node_journald.yml
+          #
+          # The default ceiling is 10% of the filesystem (max 4 GiB), which on a
+          # 77 GiB worker disk competes with containerd and Longhorn replicas.
+          [Journal]
+          SystemMaxUse={{ journald_system_max_use }}
+          SystemKeepFree={{ journald_system_keep_free }}
+      notify: restart systemd-journald
+
+    - name: Apply the change before verifying
+      ansible.builtin.meta: flush_handlers
+
+    - name: Force journald to enforce the new ceiling now
+      ansible.builtin.command:
+        cmd: journalctl --vacuum-size={{ journald_system_max_use }}
+      changed_when: true
+
+    - name: Report disk usage after the change
+      ansible.builtin.command:
+        cmd: journalctl --disk-usage
+      register: _journal_usage
+      changed_when: false
+
+    - name: Show journal usage
+      ansible.builtin.debug:
+        msg: "{{ inventory_hostname }}: {{ _journal_usage.stdout }}"
+
+  handlers:
+    - name: restart systemd-journald
+      ansible.builtin.systemd:
+        name: systemd-journald
+        state: restarted

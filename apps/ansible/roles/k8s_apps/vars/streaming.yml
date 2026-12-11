@@ -1,0 +1,80 @@
+---
+# =============================================================================
+# Streaming & messaging variables
+#
+# Mirrors the original:
+#   install_kafka()   — apps/install.sh lines 2126-2260
+#   install_redpanda() — apps/install.sh lines 2262-2277
+#
+# Kafka: raw Kubernetes StatefulSet + Service + ConfigMap (KRaft mode, no ZK)
+# Redpanda Console: Helm chart (redpanda/console) — Kafka web UI
+# =============================================================================
+
+# ---------------------------------------------------------------------------
+# Apache Kafka — KRaft mode, single replica
+# ---------------------------------------------------------------------------
+kafka_namespace: "kafka"
+kafka_image: "docker.io/apache/kafka"
+kafka_version: "3.9.0"
+kafka_replicas: 1
+kafka_cluster_id: "MkU3OEVBNTcwNTJENDM2Qk"
+
+# Persistence
+kafka_storage_class: "{{ storage_class }}"
+kafka_storage_size: "10Gi"
+
+# Resource requests / limits
+kafka_requests_cpu: "500m"
+kafka_requests_memory: "1Gi"
+kafka_limits_cpu: "1"
+kafka_limits_memory: "2Gi"
+
+# Service ports
+kafka_port: 9092
+kafka_controller_port: 9093
+
+# ---------------------------------------------------------------------------
+# Redpanda Console — Kafka web UI (Helm chart)
+# ---------------------------------------------------------------------------
+redpanda_namespace: "kafka"
+redpanda_release_name: "redpanda-console"
+redpanda_chart: "redpanda/console"
+redpanda_chart_version: ""
+redpanda_helm_timeout: "5m"
+
+# Ingress — console.<domain>
+redpanda_host: "console.{{ domain }}"
+redpanda_tls_secret: "redpanda-console-tls"
+
+# Kafka broker to connect to (same namespace, k8s service DNS)
+redpanda_kafka_broker: "kafka.kafka.svc.cluster.local:9092"
+
+# Mirrored image source (docker.redpanda.com rate-limits this network, see
+# 07-streaming.yml). Mirrored once to Harbor 2026-12-10.
+redpanda_image_registry: "harbor.example.com/library"
+redpanda_image_repository: "redpandadata-console"
+redpanda_image_tag: "v3.9.0"
+
+# ---------------------------------------------------------------------------
+# AKHQ — Kafka Web UI (raw k8s manifests)
+# ---------------------------------------------------------------------------
+# Image source. The upstream Docker Hub repository `akhqio/akhq` does not exist
+# (only `tchiotludo/akhq` is published), so we prefer the Harbor Docker Hub
+# proxy-cache and fall back to the canonical upstream repository.
+akhq_image: "harbor.example.com/dockerhub/tchiotludo/akhq"
+akhq_fallback_image: "tchiotludo/akhq"
+akhq_version: "0.25.1"
+akhq_image_pull_secret: "harbor-creds"
+akhq_use_harbor_image: true
+akhq_port: 8080
+akhq_namespace: "kafka"
+
+# Ingress — akhq.<domain>
+akhq_host: "akhq.{{ domain }}"
+akhq_tls_secret: "akhq-tls"
+
+# Resource requests / limits
+akhq_requests_cpu: "250m"
+akhq_requests_memory: "512Mi"
+akhq_limits_cpu: "500m"
+akhq_limits_memory: "1Gi"

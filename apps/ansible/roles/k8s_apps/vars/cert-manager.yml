@@ -1,0 +1,43 @@
+---
+# =============================================================================
+# cert-manager variables
+#
+# cert-manager is installed by setup-cluster.sh via static manifest (v1.16.2).
+# This file defines variables for the self-signed CA chain resources that
+# are applied by the Ansible role.
+# =============================================================================
+
+# cert-manager is installed by bootstrap — these are for reference/upgrades
+cert_manager_namespace: "cert-manager"
+cert_manager_wait_retries: 60
+cert_manager_wait_delay: 10
+
+# Helm install values — installCRDs must be true for cert-manager to work
+cert_manager_helm_values:
+  installCRDs: true
+
+# Self-signed CA configuration
+cert_manager_selfsigned_ca:
+  secret_name: "homelab-ca"
+  algorithm: "ECDSA"
+  size: 256
+
+# Wildcard certificate configuration
+cert_manager_wildcard:
+  secret_name: "wildcard-tls"
+  common_name: "*.{{ domain }}"
+  dns_names:
+    - "*.{{ domain }}"
+    - "{{ domain }}"
+
+# ── Let's Encrypt (DNS-01 via Cloudflare) ─────────────────────────────────
+# The API token is supplied by Terraform (var.cloudflare_api_token) as the
+# CLOUDFLARE_API_TOKEN environment variable of the ansible-playbook run, so
+# token rotation = change the variable + `terraform apply`.
+cert_manager_cloudflare_api_token: "{{ lookup('env', 'CLOUDFLARE_API_TOKEN') }}"
+cert_manager_cloudflare_secret_name: "cloudflare-api-token"
+cert_manager_cloudflare_secret_key: "api-token"
+
+cert_manager_letsencrypt_issuer: "letsencrypt-prod"
+cert_manager_acme_server: "https://acme-v02.api.letsencrypt.org/directory"
+cert_manager_acme_email: "{{ lookup('env', 'CERT_MANAGER_EMAIL') | default('admin@' ~ domain, true) }}"

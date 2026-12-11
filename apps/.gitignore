@@ -1,0 +1,37 @@
+# Vault / live secrets — never commit.
+*.vault-credentials.txt
+vault-credentials.txt
+app-vars/
+
+# Ansible runtime
+.vault_pass
+*.retry
+/tmp/
+*.log
+
+# Generated from templates (source of truth is the .j2)
+ansible/roles/k8s_apps/vars/enduser.yml
+
+# Generated shared vars — source of truth is infra/prod.tfvars (gitignored).
+# Commit only zz_generated.yml.example.
+ansible/group_vars/all/zz_generated.yml
+
+# App-local rendered deployments with concrete live domains (footprint, not IaC)
+osiris/
+k8s-manifests/osiris/
+
+# Local tool caches / agent config — personal, env-specific
+.codegraph/
+.headroom/
+.serena/
+.playwright-mcp/
+__pycache__/
+*.sqlite
+*.sqlite3
+config.json
+opencode.json
+opencode.jsonc
+etc-hosts.txt
+
+# Backups pulled locally
+backups/

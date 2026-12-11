@@ -1,0 +1,353 @@
+---
+# =============================================================================
+# Step 8: Registry & Storage Registries
+#
+# Deploys:
+#   - Harbor (container registry with vulnerability scanning)
+#   - Nexus (artifact repository — raw k8s manifests)
+#   - Docker Registry (lightweight Docker Hub proxy/cache)
+#
+# Dependencies: cert-manager (for Ingress TLS), Longhorn (for PVCs)
+# =============================================================================
+
+- name: "Include registry vars"
+  ansible.builtin.include_vars: registry.yml
+  tags: [registry, docker-registry, nexus]
+
+# ---------------------------------------------------------------------------
+# 8a. Harbor
+# ---------------------------------------------------------------------------
+# helm.goharbor.io (Netlify) is unreliable from this network: index.yaml loads
+# but the chart archive stalls at ~8 KiB. Prefer the vendored archive so
+# converges are reproducible offline; fall back to the repo ref if missing.
+- name: "Harbor | Check for vendored chart archive"
+  ansible.builtin.stat:
+    path: "{{ role_path }}/files/charts/harbor-{{ harbor_chart_version }}.tgz"
+  register: _harbor_chart_archive
+  tags: [registry, docker-registry, nexus]
+
+- name: "Harbor | Select chart source"
+  ansible.builtin.set_fact:
+    _harbor_chart_ref: "{{ _harbor_chart_archive.stat.path if _harbor_chart_archive.stat.exists else harbor_chart_name }}"
+  tags: [registry, docker-registry, nexus]
+
+- name: "Harbor | Deploy via Helm"
+  kubernetes.core.helm:
+    # Helm 4 server-side apply: resources were previously modified
+    # out-of-band by kubectl patch (legacy install.sh), so the field managers
+    # conflict on upgrade. Helm owns these releases; take ownership.
+    force_conflicts: true
+    name: "harbor"
+    chart_ref: "{{ _harbor_chart_ref }}"
+    chart_version: "{{ harbor_chart_version | default(omit) }}"
+    release_namespace: "{{ k8s_app_namespaces.harbor }}"
+    create_namespace: true
+    wait: true
+    timeout: "15m"
+    values:
+      expose:
+        type: ingress
+        ingress:
+          hosts:
+            core: "{{ harbor_host }}"
+          annotations:
+            cert-manager.io/cluster-issuer: "letsencrypt-prod"
+          className: "traefik"
+        tls:
+          enabled: true
+          secretName: "harbor-tls"
+      harborAdminPassword: "{{ harbor_admin_password }}"
+      persistence:
+        enabled: true
+        storageClass: "{{ storage_class }}"
+      # Longhorn is RWO (not RWM). The chart renders Deployment strategy from
+      # updateStrategy.type, and RollingUpdate on an RWO PVC blocks the incoming
+      # pod on Multi-Attach until the old one exits -> --wait hangs and the
+      # release is marked failed. Force Recreate so upgrades actually converge.
+      updateStrategy:
+        type: Recreate
+  when: harbor_enabled | default(false) | bool
+  tags: [harbor, registry]
+
+# -------- Harbor: Docker Hub proxy-cache --------
+- name: "Harbor | List configured registries"
+  ansible.builtin.uri:
+    url: "https://{{ harbor_host }}/api/v2.0/registries"
+    method: GET
+    user: admin
+    password: "{{ harbor_admin_password }}"
+    force_basic_auth: true
+    validate_certs: false
+    status_code: [200]
+  register: _harbor_registries
+  when: harbor_enabled | default(false) | bool
+  tags: [harbor, registry]
+
+- name: "Harbor | Create Docker Hub proxy-cache registry"
+  ansible.builtin.uri:
+    url: "https://{{ harbor_host }}/api/v2.0/registries"
+    method: POST
+    user: admin
+    password: "{{ harbor_admin_password }}"
+    force_basic_auth: true
+    validate_certs: false
+    body_format: json
+    body:
+      name: "{{ harbor_proxy_registry_name }}"
+      type: "docker-hub"
+      url: "{{ harbor_proxy_registry_url }}"
+      access_level: "read-only"
+    status_code: [201, 409]
+  when:
+    - harbor_enabled | default(false) | bool
+    - harbor_proxy_registry_name not in (_harbor_registries.json | map(attribute='name') | default([]) | list)
+  tags: [harbor, registry]
+
+- name: "Harbor | Get proxy-cache registry id"
+  ansible.builtin.uri:
+    url: "https://{{ harbor_host }}/api/v2.0/registries"
+    method: GET
+    user: admin
+    password: "{{ harbor_admin_password }}"
+    force_basic_auth: true
+    validate_certs: false
+    status_code: [200]
+  register: _harbor_registries_after
+  when: harbor_enabled | default(false) | bool
+  tags: [harbor, registry]
+
+- name: "Harbor | List proxy-cache projects"
+  ansible.builtin.uri:
+    url: "https://{{ harbor_host }}/api/v2.0/projects?name={{ harbor_proxy_project_name }}"
+    method: GET
+    user: admin
+    password: "{{ harbor_admin_password }}"
+    force_basic_auth: true
+    validate_certs: false
+    status_code: [200]
+  register: _harbor_projects
+  when: harbor_enabled | default(false) | bool
+  tags: [harbor, registry]
+
+- name: "Harbor | Create Docker Hub proxy-cache project"
+  ansible.builtin.uri:
+    url: "https://{{ harbor_host }}/api/v2.0/projects"
+    method: POST
+    user: admin
+    password: "{{ harbor_admin_password }}"
+    force_basic_auth: true
+    validate_certs: false
+    body_format: json
+    body:
+      project_name: "{{ harbor_proxy_project_name }}"
+      public: true
+      registry_id: "{{ (_harbor_registries_after.json | selectattr('name', 'equalto', harbor_proxy_registry_name) | first).id }}"
+    status_code: [201, 409]
+  when:
+    - harbor_enabled | default(false) | bool
+    - (_harbor_projects.json | default([]) | length) == 0
+  tags: [harbor, registry]
+
+# ---------------------------------------------------------------------------
+# 8b. Nexus (Sonatype Nexus 3 — raw k8s manifests)
+# ---------------------------------------------------------------------------
+- name: "Nexus | Create PersistentVolumeClaim"
+  kubernetes.core.k8s:
+    state: present
+    namespace: "{{ k8s_app_namespaces.nexus }}"
+    definition:
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: nexus-data
+        annotations:
+          longhorn.io/number-of-replicas: "1"
+      spec:
+        storageClassName: "{{ nexus_storage_class }}"
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: "{{ nexus_pvc_size }}"
+  when: nexus_enabled | default(false) | bool
+  tags: [nexus, registry]
+
+- name: "Nexus | Create Deployment"
+  kubernetes.core.k8s:
+    state: present
+    namespace: "{{ k8s_app_namespaces.nexus }}"
+    definition:
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: nexus
+        labels:
+          app: nexus
+      spec:
+        replicas: 1
+        # RWO Longhorn volume (nexus-data): RollingUpdate deadlocks with
+        # "Multi-Attach error" because the new pod cannot attach the volume
+        # while the old pod still holds it.
+        strategy:
+          type: Recreate
+          # Must be nulled explicitly: the live object still carries the
+          # defaulted rollingUpdate block, which is invalid with Recreate.
+          rollingUpdate: null
+        selector:
+          matchLabels:
+            app: nexus
+        template:
+          metadata:
+            labels:
+              app: nexus
+          spec:
+            securityContext:
+              fsGroup: 200
+              runAsUser: 200
+            containers:
+              - name: nexus
+                image: "{{ nexus_image }}"
+                ports:
+                  - containerPort: 8081
+                    name: http
+                  - containerPort: 5000
+                    name: docker
+                  - containerPort: 5001
+                    name: docker-hosted
+                resources:
+                  requests:
+                    cpu: "500m"
+                    memory: "2Gi"
+                  limits:
+                    cpu: "1"
+                    memory: "2Gi"
+                env:
+                  - name: INSTALL4J_ADD_VM_PARAMS
+                    value: "-Xms1g -Xmx2g -XX:MaxDirectMemorySize=2g"
+                volumeMounts:
+                  - name: data
+                    mountPath: /nexus-data
+            volumes:
+              - name: data
+                persistentVolumeClaim:
+                  claimName: nexus-data
+  when: nexus_enabled | default(false) | bool
+  tags: [nexus, registry]
+
+- name: "Nexus | Create Service"
+  kubernetes.core.k8s:
+    state: present
+    namespace: "{{ k8s_app_namespaces.nexus }}"
+    definition:
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: nexus
+        labels:
+          app: nexus
+      spec:
+        ports:
+          - port: 8081
+            targetPort: 8081
+            name: http
+          - port: 5000
+            targetPort: 5000
+            name: docker
+          - port: 5001
+            targetPort: 5001
+            name: docker-hosted
+        selector:
+          app: nexus
+  when: nexus_enabled | default(false) | bool
+  tags: [nexus, registry]
+
+- name: "Nexus | Create Ingress"
+  kubernetes.core.k8s:
+    state: present
+    namespace: "{{ k8s_app_namespaces.nexus }}"
+    definition:
+      apiVersion: networking.k8s.io/v1
+      kind: Ingress
+      metadata:
+        name: nexus
+        annotations:
+          cert-manager.io/cluster-issuer: "letsencrypt-prod"
+      spec:
+        ingressClassName: "traefik"
+        rules:
+          - host: "{{ nexus_host }}"
+            http:
+              paths:
+                - path: /
+                  pathType: Prefix
+                  backend:
+                    service:
+                      name: nexus
+                      port:
+                        number: 8081
+        tls:
+          - hosts:
+              - "{{ nexus_host }}"
+            secretName: "nexus-tls"
+  when: nexus_enabled | default(false) | bool
+  tags: [nexus, registry]
+
+# ---------------------------------------------------------------------------
+# 8c. Docker Registry
+# ---------------------------------------------------------------------------
+- name: "Docker Registry | Deploy via Helm"
+  kubernetes.core.helm:
+    # Helm 4 server-side apply: resources were previously modified
+    # out-of-band by kubectl patch (legacy install.sh), so the field managers
+    # conflict on upgrade. Helm owns these releases; take ownership.
+    force_conflicts: true
+    name: "docker-registry"
+    chart_ref: "{{ docker_registry_chart_name }}"
+    chart_version: "{{ docker_registry_chart_version | default(omit) }}"
+    release_namespace: "{{ k8s_app_namespaces.docker_registry }}"
+    create_namespace: true
+    wait: true
+    timeout: "10m"
+    values:
+      # RWO Longhorn volume: RollingUpdate deadlocks with "Multi-Attach error"
+      # (new pod cannot attach while the old one still holds the volume).
+      updateStrategy:
+        type: Recreate
+      persistence:
+        enabled: true
+        storageClass: "{{ storage_class }}"
+        size: "{{ docker_registry_pvc_size }}"
+      ingress:
+        enabled: true
+        ingressClassName: "traefik"
+        annotations:
+          cert-manager.io/cluster-issuer: "letsencrypt-prod"
+        hosts:
+          - "{{ docker_registry_host }}"
+        tls:
+          - hosts:
+              - "{{ docker_registry_host }}"
+            secretName: "registry-tls"
+      secrets:
+        htpasswd: ""
+      configData:
+        version: 0.1
+        log:
+          fields:
+            service: registry
+        storage:
+          cache:
+            blobdescriptor: inmemory
+        http:
+          addr: ":5000"
+          headers:
+            X-Content-Type-Options: [nosniff]
+        health:
+          storagedriver:
+            enabled: true
+            interval: 10s
+            threshold: 3
+        proxy:
+          remoteurl: "{{ harbor_proxy_registry_url }}"
+  when: docker_registry_enabled | default(false) | bool
+  tags: [docker-registry, registry]

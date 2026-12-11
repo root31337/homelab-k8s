@@ -1,0 +1,96 @@
+---
+# =============================================================================
+# Upstream DNS for the cluster nodes
+#
+# After the ISP change the nodes get 8.8.8.8/143 from DHCP, and that
+# resolver answers nothing for a lot of external names:
+#
+#   ghcr.io, quay.io, docker.io, ntp.ubuntu.com, api.telegram.org -> empty
+#
+# Everything is actually reachable by IP (ghcr.io 140.82.121.33:443 answers
+# 401, UDP/123 reaches ntp.ubuntu.com), so only name resolution is broken.
+# That single fact explained:
+#
+#   * every image pull failing (ghcr.io / quay.io / dockerhub mirror)
+#   * systemd-timesyncd: "Timed out waiting for reply from ntp.ubuntu.com"
+#   * trivy scan jobs dying with "lookup ghcr.io ... server misbehaving"
+#
+# systemd-resolved is the stub at 127.0.0.53, so the fix is a drop-in.
+#
+# SAFE FOR INTERNAL NAMES: /etc/hosts on every node already pins all
+# *.example.com hosts to 10.0.0.160 (Traefik LB), and containerd reaches
+# Harbor through certs.d/harbor.example.com/hosts.toml ->
+# http://10.0.0.162:5000, not via DNS. So public resolvers only take over
+# names that were unresolvable before.
+#
+# Usage (from the ansible/ directory):
+#   ansible-playbook playbooks/node_dns.yml --vault-password-file ~/.vault-password \
+#     -e ansible_ssh_private_key_file=$HOME/.ssh/id_rsa
+# =============================================================================
+
+- name: Point the nodes at working upstream resolvers
+  hosts: k8s_cluster
+  become: true
+  gather_facts: false
+
+  vars:
+    upstream_dns: "1.1.1.1 8.8.8.8"
+    fallback_dns: "9.9.9.9"
+    # Names that must resolve after the switch: registries + NTP.
+    dns_probe_names:
+      - ghcr.io
+      - quay.io
+      - registry-1.docker.io
+      - ntp.ubuntu.com
+
+  tasks:
+    - name: Ensure the resolved drop-in directory exists
+      ansible.builtin.file:
+        path: /etc/systemd/resolved.conf.d
+        state: directory
+        mode: "0755"
+
+    - name: Configure public upstream resolvers
+      ansible.builtin.copy:
+        dest: /etc/systemd/resolved.conf.d/90-upstream-dns.conf
+        mode: "0644"
+        content: |
+          # Managed by ansible/playbooks/node_dns.yml
+          # The ISP resolvers handed out by DHCP return empty answers for
+          # ghcr.io / quay.io / docker.io / ntp.ubuntu.com. `Domains=~.` makes
+          # these servers the default route for every name (without it
+          # systemd-resolved may keep using the link's DHCP servers).
+          [Resolve]
+          DNS={{ upstream_dns }}
+          FallbackDNS={{ fallback_dns }}
+          Domains=~.
+      notify: restart systemd-resolved
+
+    - name: Apply the change before verifying
+      ansible.builtin.meta: flush_handlers
+
+    - name: Verify the previously broken names resolve
+      ansible.builtin.command:
+        cmd: getent hosts {{ item }}
+      register: _dns_probe
+      changed_when: false
+      retries: 10
+      delay: 3
+      until: _dns_probe.rc == 0
+      loop: "{{ dns_probe_names }}"
+
+    - name: Report the active resolvers
+      ansible.builtin.command:
+        cmd: resolvectl status
+      register: _resolved_status
+      changed_when: false
+
+    - name: Show upstream DNS
+      ansible.builtin.debug:
+        msg: "{{ _resolved_status.stdout_lines | select('match', '.*(DNS Servers|Current DNS Server).*') | list }}"
+
+  handlers:
+    - name: restart systemd-resolved
+      ansible.builtin.systemd:
+        name: systemd-resolved
+        state: restarted

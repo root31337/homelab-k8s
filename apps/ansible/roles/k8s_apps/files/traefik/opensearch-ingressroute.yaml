@@ -1,0 +1,33 @@
+---
+# OpenSearch IngressRoute — Traefik -> HTTPS backend
+# Standard Helm Ingress sends HTTP to port 9200, but OpenSearch speaks HTTPS.
+# This IngressRoute with ServersTransport handles HTTPS -> HTTPS proxying.
+apiVersion: traefik.io/v1alpha1
+kind: ServersTransport
+metadata:
+  name: opensearch-transport
+  namespace: opensearch
+spec:
+  serverName: opensearch-cluster-master.opensearch.svc.cluster.local
+  insecureSkipVerify: true
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: opensearch-ingressroute
+  namespace: opensearch
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+spec:
+  entryPoints:
+    - websecure
+  routes:
+  - match: Host("opensearch.example.com")
+    kind: Rule
+    services:
+    - name: opensearch-cluster-master
+      port: 9200
+      scheme: https
+      serversTransport: opensearch-transport
+  tls:
+    secretName: opensearch-tls

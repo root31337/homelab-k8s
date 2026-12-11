@@ -1,0 +1,205 @@
+---
+# =============================================================================
+# Step 4: MinIO S3 object storage
+#
+# Installs MinIO via the official minio/minio Helm chart in standalone mode.
+# Creates:
+#   1. MinIO stateful pod + 50 Gi PVC (longhorn)
+#   2. S3 API ingress at minio.<domain> with TLS
+#   3. Console web UI ingress at console.minio.<domain> with TLS
+#   4. Default "homelab" bucket (private)
+#
+# Image handling:
+#   The chart's default image (quay.io/minio/minio) is not reliably reachable
+#   from this cluster and ships a different entrypoint. We pull the Bitnami
+#   built image from Harbor when Harbor is available, otherwise we fall back to
+#   the upstream mirror tag (this step runs before 08-registry on a fresh
+#   cluster).
+# =============================================================================
+
+- name: "minio | Load vars"
+  ansible.builtin.include_vars: minio.yml
+  tags: [always]
+
+- name: "minio | Check whether Harbor is available for image pulls"
+  kubernetes.core.k8s_info:
+    api_version: v1
+    kind: Secret
+    namespace: harbor
+    name: harbor-core
+    kubeconfig: "{{ kubeconfig_path }}"
+  register: _minio_harbor_check
+  failed_when: false
+  when: minio_use_harbor_image | default(true) | bool
+
+- name: "minio | Select image source"
+  ansible.builtin.set_fact:
+    _minio_use_harbor: "{{ (minio_use_harbor_image | default(true) | bool) and ((_minio_harbor_check.resources | default([])) | length > 0) }}"
+
+- name: "minio | Compute image repository and tag"
+  ansible.builtin.set_fact:
+    _minio_image_repo: "{{ minio_image_repository if _minio_use_harbor else minio_fallback_image_repository }}"
+    _minio_image_tag: "{{ minio_image_tag if _minio_use_harbor else minio_fallback_image_tag }}"
+
+- name: "minio | Create Harbor image pull secret"
+  kubernetes.core.k8s:
+    state: present
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: "{{ minio_image_pull_secret }}"
+        namespace: "{{ minio_namespace }}"
+      type: kubernetes.io/dockerconfigjson
+      data:
+        .dockerconfigjson: "{{ _minio_dockerconfig | b64encode }}"
+  vars:
+    _minio_harbor_password: "{{ _minio_harbor_check.resources[0].data.HARBOR_ADMIN_PASSWORD | b64decode }}"
+    _minio_dockerconfig: >-
+      {{
+        {
+          'auths': {
+            minio_image_registry: {
+              'username': minio_image_username,
+              'password': _minio_harbor_password,
+              'auth': ((minio_image_username ~ ':' ~ _minio_harbor_password) | b64encode)
+            }
+          }
+        } | to_json
+      }}
+  when: _minio_use_harbor | bool
+
+- name: "minio | Install MinIO via Helm"
+  kubernetes.core.helm:
+    name: "{{ minio_release_name }}"
+    chart_ref: "{{ minio_chart }}"
+    release_namespace: "{{ minio_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+    # wait is disabled on purpose: the chart's default argument list is invalid
+    # for the Bitnami image, so we patch the command right after the release is
+    # created and only then wait for the rollout.
+    wait: false
+    timeout: "{{ minio_helm_timeout }}"
+    # Helm 4 uses server-side apply. The task below patches
+    # .spec.template.spec.containers[name=minio].command out-of-band (chart
+    # defaults are invalid for the Bitnami image), so the field is owned by
+    # the "kubectl-patch" field manager. Without force_conflicts the next
+    # upgrade dies with:
+    #   conflict with "kubectl-patch" ... containers[name="minio"].command
+    # force_conflicts lets Helm take ownership again on every upgrade.
+    force_conflicts: true
+    # The chart's only hook is the post-install/post-upgrade Job that creates
+    # the `buckets` value. Helm runs hooks *before* returning, i.e. before we
+    # can patch the command below, and the Job cannot complete while the pod is
+    # still crash-looping on the chart's default command. Skipping hooks makes
+    # upgrades deterministic; buckets are created by the task after the
+    # rollout instead.
+    disable_hook: true
+    values:
+      mode: "{{ minio_mode }}"
+      replicas: "{{ minio_replicas }}"
+      rootUser: "{{ minio_root_user }}"
+      rootPassword: "{{ minio_root_password }}"
+      image:
+        repository: "{{ _minio_image_repo }}"
+        tag: "{{ _minio_image_tag }}"
+        pullPolicy: IfNotPresent
+      imagePullSecrets: "{{ [{'name': minio_image_pull_secret}] if _minio_use_harbor | bool else [] }}"
+      persistence:
+        enabled: "{{ minio_persistence_enabled }}"
+        storageClass: "{{ minio_storage_class }}"
+        size: "{{ minio_storage_size }}"
+      resources: "{{ minio_resources }}"
+      ingress:
+        enabled: "{{ minio_ingress_enabled }}"
+        ingressClassName: "{{ minio_ingress_class }}"
+        annotations:
+          cert-manager.io/cluster-issuer: "{{ minio_cluster_issuer }}"
+        hosts:
+          - "minio.{{ domain }}"
+        tls:
+          - hosts:
+              - "minio.{{ domain }}"
+            secretName: minio-tls
+      consoleIngress:
+        enabled: "{{ minio_ingress_enabled }}"
+        ingressClassName: "{{ minio_ingress_class }}"
+        annotations:
+          cert-manager.io/cluster-issuer: "{{ minio_cluster_issuer }}"
+        hosts:
+          - "console.minio.{{ domain }}"
+        tls:
+          - hosts:
+              - "console.minio.{{ domain }}"
+            secretName: minio-console-tls
+  register: _minio_install
+
+- name: "minio | Patch container command for the Bitnami image"
+  kubernetes.core.k8s:
+    state: patched
+    api_version: apps/v1
+    kind: Deployment
+    name: "{{ minio_release_name }}"
+    namespace: "{{ minio_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      spec:
+        template:
+          spec:
+            containers:
+              - name: minio
+                command: "{{ minio_container_command }}"
+
+- name: "minio | Force Recreate strategy (RWO PVC)"
+  kubernetes.core.k8s:
+    state: patched
+    api_version: apps/v1
+    kind: Deployment
+    name: "{{ minio_release_name }}"
+    namespace: "{{ minio_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      spec:
+        strategy:
+          type: Recreate
+          rollingUpdate: null
+
+- name: "minio | Wait for the MinIO rollout"
+  kubernetes.core.k8s_info:
+    api_version: apps/v1
+    kind: Deployment
+    name: "{{ minio_release_name }}"
+    namespace: "{{ minio_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+  register: _minio_deploy
+  until: (_minio_deploy.resources[0].status.readyReplicas | default(0)) >= 1
+  retries: 40
+  delay: 15
+
+- name: "minio | Find the running MinIO pod"
+  kubernetes.core.k8s_info:
+    api_version: v1
+    kind: Pod
+    namespace: "{{ minio_namespace }}"
+    label_selectors:
+      - "app={{ minio_release_name }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+  register: _minio_pods
+
+- name: "minio | Ensure buckets exist"
+  kubernetes.core.k8s_exec:
+    namespace: "{{ minio_namespace }}"
+    pod: "{{ _minio_pods.resources | selectattr('status.phase', 'equalto', 'Running') | map(attribute='metadata.name') | first }}"
+    container: "{{ minio_release_name }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    command: >-
+      sh -c 'export MC_CONFIG_DIR=/tmp/.mc;
+      mc alias set local http://127.0.0.1:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null;
+      mc mb --ignore-existing local/{{ item.name }}'
+  loop: "{{ minio_buckets }}"
+  loop_control:
+    label: "{{ item.name }}"
+  changed_when: false
+  no_log: true

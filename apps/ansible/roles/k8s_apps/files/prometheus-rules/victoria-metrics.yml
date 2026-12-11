@@ -1,0 +1,85 @@
+# Правила для архива VictoriaMetrics.
+#
+# Prometheus собирает и алертит, история глубже 14 дней живёт в VM (30d).
+# Заполнение тома vmstorage не роняет сбор — Prometheus продолжает писать в
+# свой TSDB, — но при 100% vmstorage уходит в read-only, и remote write
+# начинает терять данные. Поэтому предупреждаем заранее: 25% и 10% свободного.
+#
+# Оценка свободного места берётся из kubelet_volume_stats_* (а не из
+# vm_free_disk_space_bytes), чтобы не зависеть от размера тома: при
+# расширении PVC пороги в процентах остаются верными.
+
+- name: victoriametrics.storage
+  rules:
+    - alert: VMStorageDiskFillingUp
+      expr: |
+        kubelet_volume_stats_available_bytes{persistentvolumeclaim=~"vmstorage.*"}
+          / kubelet_volume_stats_capacity_bytes{persistentvolumeclaim=~"vmstorage.*"}
+          < 0.25
+      for: 15m
+      labels:
+        severity: warning
+      annotations:
+        summary: "vmstorage: свободно меньше 25% на {{ $labels.persistentvolumeclaim }}"
+        description: >-
+          На томе {{ $labels.persistentvolumeclaim }} (нода {{ $labels.instance }})
+          осталось {{ $value | humanizePercentage }} свободного места.
+          При 30-дневном retention VM держит до двух месячных партиций, так что
+          запас нужно восстанавливать до того, как том кончится: расширить PVC
+          (Longhorn умеет онлайн, allowVolumeExpansion=true) или снизить поток.
+
+    - alert: VMStorageDiskCritical
+      expr: |
+        kubelet_volume_stats_available_bytes{persistentvolumeclaim=~"vmstorage.*"}
+          / kubelet_volume_stats_capacity_bytes{persistentvolumeclaim=~"vmstorage.*"}
+          < 0.10
+      for: 5m
+      labels:
+        severity: critical
+      annotations:
+        summary: "vmstorage: свободно меньше 10% на {{ $labels.persistentvolumeclaim }}"
+        description: >-
+          На томе {{ $labels.persistentvolumeclaim }} осталось
+          {{ $value | humanizePercentage }}. Следующий шаг — read-only и потеря
+          новых сэмплов в архиве. Расширять том или чистить retention.
+
+    - alert: VMStorageReadOnly
+      expr: vm_storage_is_read_only > 0
+      for: 5m
+      labels:
+        severity: critical
+      annotations:
+        summary: "vmstorage {{ $labels.instance }} перешёл в read-only"
+        description: >-
+          Хранилище смонтировано только для чтения: remote write из Prometheus
+          больше не принимается, история в архиве перестала расти.
+          Проверить свободное место на томе и журнал vmstorage.
+
+- name: victoriametrics.ingest
+  rules:
+    - alert: PrometheusRemoteWriteFailing
+      expr: rate(prometheus_remote_storage_samples_failed_total[5m]) > 0
+      for: 15m
+      labels:
+        severity: warning
+      annotations:
+        summary: "Prometheus не может писать в VictoriaMetrics"
+        description: >-
+          {{ $value | humanize }} сэмплов/с отбрасывается при remote write в
+          течение 15 минут. Причина обычно в vminsert/vmstorage: недоступность,
+          переполнение тома или несовпадение схемы.
+
+    - alert: PrometheusRemoteWriteStalled
+      expr: |
+        rate(prometheus_remote_storage_samples_total[10m]) == 0
+          and
+        rate(prometheus_tsdb_head_samples_appended_total[10m]) > 0
+      for: 15m
+      labels:
+        severity: warning
+      annotations:
+        summary: "Prometheus пишет локально, но не отправляет в архив"
+        description: >-
+          Сбор идёт (в TSDB попадают сэмплы), а remote write в VictoriaMetrics
+          стоит уже 15 минут. Проверить vminsert и очередь
+          prometheus_remote_storage_samples_pending.

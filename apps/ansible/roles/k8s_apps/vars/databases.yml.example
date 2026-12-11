@@ -1,0 +1,31 @@
+---
+# databases.yml.example — schema of the vault-encrypted databases.yml
+#
+# The REAL databases.yml is ansible-vault encrypted (AES256) and kept ONLY in the
+# local-only (gitignored) copy of this repo. It is
+# NOT published here. To deploy, create databases.yml from this schema, encrypt it,
+# and pass --vault-password-file at runtime.
+#
+# Values below are illustrative placeholders — never commit real credentials.
+#
+cnpg_admin_password: "CHANGE_ME"
+cnpg_app_password: "CHANGE_ME"
+cnpg_app_user: ""
+cnpg_cluster_name: ""
+cnpg_databases: ""
+cnpg_image: ""
+cnpg_instances: ""
+cnpg_manifest_url: ""
+cnpg_max_connections: ""
+cnpg_operator_namespace: ""
+cnpg_operator_version: ""
+cnpg_release: ""
+cnpg_shared_buffers: ""
+cnpg_storage_class: ""
+cnpg_storage_size: ""
+nextcloud_admin_password: "CHANGE_ME"
+opensearch_admin_password: "CHANGE_ME"
+opensearch_dashboards_cookie: "CHANGE_ME"
+redis_host_path: ""
+redis_image: ""
+redis_replicas: ""

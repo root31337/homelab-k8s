@@ -1,0 +1,73 @@
+---
+# =============================================================================
+# Node-level ingress hostname overrides
+#
+# containerd on the nodes cannot resolve *.example.com to the in-cluster
+# load balancer (no hairpin NAT), which breaks image pulls from Harbor. This
+# playbook pins every ingress hostname to the MetalLB address in /etc/hosts on
+# all cluster nodes.
+#
+# The CoreDNS override in the k8s_apps role covers in-cluster clients; this
+# playbook covers the container runtime and anything else bypassing CoreDNS.
+#
+# Usage:
+#   ansible-playbook playbooks/node_hosts.yml --vault-password-file ~/.vault-password
+#
+# Use --check to preview, or -e node_hosts_state=absent to remove the block.
+# =============================================================================
+
+- name: Pin ingress hostnames on cluster nodes
+  hosts: k8s_cluster
+  become: true
+  gather_facts: false
+
+  vars_files:
+    - ../roles/k8s_apps/vars/dns.yml
+
+  tasks:
+    # NOTE: do not use `| join('\n')` here — Ansible's templar keeps the `\n`
+    # escape literal, which wrote one hosts line containing "\n" instead of
+    # one line per host. A Jinja loop emits real newlines from the source.
+    - name: Build ingress host block
+      ansible.builtin.set_fact:
+        _node_hosts_block: |
+          {% for host in coredns_internal_hosts %}{{ ingress_lb_ip }} {{ host }}
+          {% endfor %}
+
+    - name: Ensure /etc/hosts contains the ingress host block
+      ansible.builtin.blockinfile:
+        path: /etc/hosts
+        marker: "# {mark} ANSIBLE MANAGED - ingress hosts (hairpin workaround)"
+        state: "{{ node_hosts_state | default('present') }}"
+        block: "{{ _node_hosts_block }}"
+
+# =============================================================================
+# containerd docker.io registry mirror
+#
+# production.cloudfront.docker.com (Docker Hub's blob CDN) is unreachable from
+# this network: blob requests hang until containerd's deadline expires, so any
+# image that is not already cached fails to pull (this broke Trivy scan jobs).
+# mirror.gcr.io serves the same blobs and is reachable, so it must be the first
+# endpoint. setup-cluster.sh writes the section on fresh nodes; this play
+# enforces the endpoint list idempotently on existing ones.
+# =============================================================================
+- name: Point containerd docker.io mirror at mirror.gcr.io
+  hosts: k8s_cluster
+  become: true
+  gather_facts: false
+
+  tasks:
+    - name: Ensure docker.io mirror endpoints prefer mirror.gcr.io
+      ansible.builtin.replace:
+        path: /etc/containerd/config.toml
+        # Matches both the upstream default list and the already-fixed list, so
+        # repeat runs are no-ops and no duplicate TOML table is ever appended.
+        regexp: '^\s*endpoint = \["(?:https://mirror\.gcr\.io", )?"https://dockerhub\.timeweb\.cloud", "https://registry-1\.docker\.io"\]$'
+        replace: '  endpoint = ["https://mirror.gcr.io", "https://dockerhub.timeweb.cloud", "https://registry-1.docker.io"]'
+      notify: restart containerd
+
+  handlers:
+    - name: restart containerd
+      ansible.builtin.systemd:
+        name: containerd
+        state: restarted

@@ -1,0 +1,162 @@
+# =============================================================================
+# Step 10: k8up backup operator
+# k8up is deployed via Helm from the k8up-io Helm repository.
+# It backs up PVCs to MinIO (S3-compatible storage) using restic.
+#
+# Resources:
+#   1. k8up namespace + secrets for S3 and restic repo
+#   2. k8up Helm release (operator + CRDs)
+#   3. BackupSchedule CRD — periodic backup/check/prune lifecycle
+#   4. InitialBackup CRD — run an immediate first backup on install
+# =============================================================================
+
+- name: "k8up | Load vars"
+  ansible.builtin.include_vars: k8up.yml
+  tags: [k8up]
+
+- name: "k8up | Verify k8up namespace exists"
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: v1
+      kind: Namespace
+      metadata:
+        name: "{{ k8up_namespace }}"
+  tags: [k8up]
+
+- name: "k8up | Create S3 credentials secret for BackupSchedule"
+  kubernetes.core.k8s:
+    state: present
+    namespace: "{{ k8up_namespace }}"
+    definition:
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: k8up-s3-credentials
+      type: Opaque
+      stringData:
+        accessKeyID: "{{ k8up_s3_access_key }}"
+        secretAccessKey: "{{ k8up_s3_secret_key }}"
+  when: k8up_s3_access_key is defined and k8up_s3_secret_key is defined
+  tags: [k8up]
+
+- name: "k8up | Create restic repo password secret"
+  kubernetes.core.k8s:
+    state: present
+    namespace: "{{ k8up_namespace }}"
+    definition:
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: k8up-repo-password
+      type: Opaque
+      stringData:
+        password: "{{ k8up_repo_password }}"
+  when: k8up_repo_password is defined
+  tags: [k8up]
+
+- name: "k8up | Add Helm repository"
+  kubernetes.core.helm_repository:
+    name: "{{ k8up_helm_repo_name }}"
+    repo_url: "{{ k8up_helm_repo_url }}"
+  tags: [k8up]
+
+- name: "k8up | Create temp file for Helm values"
+  ansible.builtin.tempfile:
+    state: file
+    suffix: .k8up-values.yml
+  register: _k8up_helm_values_file
+  # temp-file plumbing, not cluster state
+  changed_when: false
+  tags: [k8up]
+
+- name: "k8up | Write Helm values to temp file"
+  ansible.builtin.copy:
+    dest: "{{ _k8up_helm_values_file.path }}"
+    content: "{{ k8up_helm_values | to_nice_yaml }}"
+  changed_when: false
+  tags: [k8up]
+
+- name: "k8up | Install k8up via Helm"
+  ansible.builtin.shell: |
+    set -e
+    helm upgrade --install k8up {{ k8up_helm_repo_name }}/k8up \
+      --namespace "{{ k8up_namespace }}" \
+      --kubeconfig "{{ kubeconfig_path }}" \
+      --values "{{ _k8up_helm_values_file.path }}" \
+      --reset-values \
+      --force-conflicts \
+      --take-ownership \
+      --history-max 10 \
+      {% if k8up_chart_version is defined %}--version {{ k8up_chart_version }}{% endif %}
+  register: _k8up_helm_result
+  changed_when: '"upgraded" in _k8up_helm_result.stdout or "installed" in _k8up_helm_result.stdout'
+  retries: 3
+  tags: [k8up]
+
+- name: "k8up | Clean up temp Helm values file"
+  ansible.builtin.file:
+    path: "{{ _k8up_helm_values_file.path }}"
+    state: absent
+  changed_when: false
+  tags: [k8up]
+
+- name: "k8up | Wait for k8up deployment to be ready"
+  kubernetes.core.k8s_info:
+    api: v1
+    kind: Pod
+    namespace: "{{ k8up_namespace }}"
+    label_selectors:
+      - "app.kubernetes.io/name = k8up"
+  register: _k8up_pods
+  retries: 15
+  delay: 10
+  until: >
+    _k8up_pods.resources |
+    selectattr('status.phase', 'equalto', 'Running') |
+    list | length > 0
+  tags: [k8up]
+
+- name: "k8up | Apply BackupSchedule and InitialBackup CRDs"
+  kubernetes.core.k8s:
+    state: present
+    namespace: "{{ k8up_namespace }}"
+    definition:
+      apiVersion: k8up.io/v1
+      kind: Schedule
+      metadata:
+        name: k8up-backup-schedule
+      spec:
+        backend:
+          s3:
+            endpoint: "{{ k8up_s3_endpoint }}"
+            bucket: "{{ k8up_s3_bucket }}"
+            accessKeyIDSecretRef:
+              name: k8up-s3-credentials
+              key: accessKeyID
+            secretAccessKeySecretRef:
+              name: k8up-s3-credentials
+              key: secretAccessKey
+          repoPasswordSecretRef:
+            name: k8up-repo-password
+            key: password
+        backup:
+          schedule: "{{ k8up_backup_schedule }}"
+          failedJobsHistoryLimit: 2
+          successfulJobsHistoryLimit: 3
+        check:
+          schedule: "{{ k8up_check_schedule }}"
+          failedJobsHistoryLimit: 2
+          successfulJobsHistoryLimit: 3
+        prune:
+          schedule: "{{ k8up_prune_schedule }}"
+          failedJobsHistoryLimit: 2
+          successfulJobsHistoryLimit: 3
+          retention:
+            keepHourly: "{{ k8up_keep_hourly }}"
+            keepDaily: "{{ k8up_keep_daily }}"
+            keepWeekly: "{{ k8up_keep_weekly }}"
+            keepMonthly: "{{ k8up_keep_monthly }}"
+            keepYearly: "{{ k8up_keep_yearly }}"
+            keepLast: "{{ k8up_keep_last }}"
+  tags: [k8up]

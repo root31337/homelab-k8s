@@ -1,0 +1,34 @@
+---
+# security.yml.example — schema of the vault-encrypted security.yml
+#
+# The REAL security.yml is ansible-vault encrypted (AES256) and kept ONLY in the
+# local-only (gitignored) copy of this repo. It is
+# NOT published here. To deploy, create security.yml from this schema, encrypt it,
+# and pass --vault-password-file at runtime.
+#
+# Values below are illustrative placeholders — never commit real credentials.
+#
+greenbone_host: ""
+keycloak_admin_password: "CHANGE_ME"
+keycloak_chart_name: ""
+keycloak_chart_version: ""
+keycloak_db_password: "CHANGE_ME"
+keycloak_host: ""
+keycloak_image_tag: ""
+keycloak_pvc_size: ""
+kyverno_chart_name: ""
+kyverno_chart_version: ""
+sealed_secrets_chart_name: ""
+sealed_secrets_chart_version: ""
+vault_chart_name: ""
+vault_chart_version: ""
+vault_container_security_context: ""
+vault_host: ""
+vault_image_registry: ""
+vault_image_repository: ""
+vault_image_tag: ""
+vault_injector_image_repository: ""
+vault_injector_image_tag: ""
+vault_pod_security_context: ""
+vault_pvc_size: ""
+vault_unseal_key_b64: ""

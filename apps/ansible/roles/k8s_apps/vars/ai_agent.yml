@@ -1,0 +1,32 @@
+---
+# ---------------------------------------------------------------------------
+# local-k8s-ai-agent — cluster-aware read-only AI assistant
+# https://github.com/MaryamTavakkoli/local-k8s-ai-agent
+# FastAPI UI/API + Ollama (mistral 7B) + read-only ServiceAccount.
+# ---------------------------------------------------------------------------
+ai_agent_enabled: true
+ai_agent_namespace: ai-devops
+ai_agent_host: "ai.{{ domain }}"
+ai_agent_image: "harbor.example.com/library/local-k8s-ai-agent"
+ai_agent_image_tag: "v5-amd64"   # cluster-aware: /ask & /diagnose gather cluster-wide context (nodes, namespaces, all pods) — not just the namespace the pod runs in; rebuilt from clean upstream (no /login fork)
+# Ollama живёт на выделенной VM 111 (10.0.0.89), а не в поде:
+# у неё 62 GB моделей на диске и keep_alive=-1 (нет cold-start).
+# In-cluster Ollama оставлен как резерв: реплики 0, PVC сохраняется.
+ai_agent_ollama_external: true
+ai_agent_ollama_url: "http://10.0.0.89:11434"
+ai_agent_ollama_replicas: 0
+# k8s-assistant:7b = qwen2.5-coder:7b + PARAMETER num_thread 8 + num_predict 320
+# (Modelfile: ~/work/ML/ollama/Modelfile.k8s-assistant on the Ollama host).
+# num_thread 8 обязателен: контейнер ограничен cpuset 0-7, иначе ollama берёт 20 потоков
+# из /proc/cpuinfo -> барьерный thrash и 0.1 tok/s вместо 5.5.
+# num_predict 200 обязателен: агент не передаёт options.num_predict, иначе генерация
+# идёт до EOS/контекста 8192 (~28 минут на CPU). 200 токенов ≈ 40 s ответа.
+ai_agent_model: "k8s-assistant:7b"
+ai_agent_ollama_image: "ollama/ollama:0.6.8"
+ai_agent_storage: "10Gi"
+ai_agent_storage_class: "longhorn"
+# mistral 7B Q4 needs ~4.5 GB RSS; workers have 32 GB, masters/storage only 8 GB.
+ai_agent_ollama_memory_request: "4Gi"
+ai_agent_ollama_memory_limit: "6Gi"
+ai_agent_cpu_request: "1000m"
+ai_agent_cpu_limit: "3000m"

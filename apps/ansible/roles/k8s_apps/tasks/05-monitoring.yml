@@ -1,0 +1,986 @@
+---
+# =============================================================================
+# Step 5: Monitoring stack
+#
+# Installs the full monitoring stack via Helm. Each app can be individually
+# enabled/disabled via flags in defaults/main.yml.
+#
+# Apps in this file (in installation order):
+#   1. kube-prometheus-stack (Prometheus + AlertManager)
+#   2. Grafana (UI, dashboards, preconfigured datasources)
+#   3. Loki (log aggregation)
+#   4. Victoria Metrics Cluster (TSDB alternative)
+#   5. OpenTelemetry Collector (OTLP receiver → logging exporter)
+#   6. Uptime Kuma (uptime monitoring)
+#   7. cert-exporter (DISABLED — image returns 403)
+#
+# All Helm repos are pre-registered in vars/main.yml → helm_repos.
+# All chart values are centered in vars/monitoring.yml.
+# =============================================================================
+
+- name: "monitoring | Load vars"
+  ansible.builtin.include_vars: monitoring.yml
+  tags: [always]
+
+- name: "logging | Load vars"
+  ansible.builtin.include_vars: logging.yml
+  tags: [always]
+
+# ingress_lb_ip lives here; the setup script needs it because the LAN cannot
+# reach the public WAN address of the ingress hostnames (no hairpin NAT).
+- name: "logging | Load ingress address"
+  ansible.builtin.include_vars: dns.yml
+  tags: [always]
+
+# opensearch_admin_password lives in the vaulted databases.yml; loading it here
+# keeps `-t logging` self-contained.
+- name: "logging | Load OpenSearch credentials from vault"
+  ansible.builtin.include_vars: databases.yml
+  tags: [always]
+
+# ---------------------------------------------------------------------------
+# 1. kube-prometheus-stack (Prometheus + AlertManager)
+# ---------------------------------------------------------------------------
+- name: "prometheus | Install kube-prometheus-stack"
+  kubernetes.core.helm:
+    # Helm 4 server-side apply: resources were previously modified
+    # out-of-band by kubectl patch (legacy install.sh), so the field managers
+    # conflict on upgrade. Helm owns these releases; take ownership.
+    force_conflicts: true
+    name: "{{ prometheus_release_name }}"
+    chart_ref: "{{ prometheus_chart }}"
+    chart_version: "{{ prometheus_chart_version }}"
+    release_namespace: "{{ prometheus_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+    wait: true
+    timeout: "{{ prometheus_helm_timeout }}"
+    values:
+      grafana:
+        enabled: false
+      alertmanager:
+        enabled: true
+        ingress:
+          enabled: "{{ alertmanager_ingress_enabled }}"
+          ingressClassName: "{{ alertmanager_ingress_class }}"
+          annotations:
+            cert-manager.io/cluster-issuer: "{{ alertmanager_cluster_issuer }}"
+          hosts:
+            - "alertmanager.{{ domain }}"
+          paths:
+            - /
+          tls:
+            - hosts:
+                - "alertmanager.{{ domain }}"
+              secretName: alertmanager-tls
+      # Правила алертов для архива VictoriaMetrics (место на томах vmstorage
+      # и состояние remote write). Список групп лежит в files/, чтобы его можно
+      # было читать и диффать как обычный YAML, а не как блок внутри values.
+      additionalPrometheusRulesMap:
+        victoria-metrics:
+          groups: "{{ lookup('file', 'files/prometheus-rules/victoria-metrics.yml') | from_yaml }}"
+      # kubelet (cAdvisor) — самый тяжёлый источник после apiserver: ~80k рядов
+      # до metric relabeling. В чарте он собирается каждые 10s — это втрое
+      # больше сэмплов, чем у остальных таргетов. Держим общий интервал.
+      kubelet:
+        serviceMonitor:
+          interval: "{{ prometheus_scrape_interval }}"
+      prometheus:
+        prometheusSpec:
+          # Глобальный дефолт для всех ServiceMonitor/PodMonitor без явного interval.
+          scrapeInterval: "{{ prometheus_scrape_interval }}"
+          # Локальная история остаётся короткой: глубже 14 дней читаем из
+          # VictoriaMetrics (datasource в Grafana).
+          retention: "{{ prometheus_retention }}"
+          # Prometheus остаётся единственным сборщиком и источником алертов;
+          # всё, что он записал, дублируется в архив VictoriaMetrics.
+          remoteWrite:
+            - url: "http://victoria-metrics-victoria-metrics-cluster-vminsert.{{ prometheus_namespace }}.svc.cluster.local:8480/insert/0/prometheus/api/v1/write"
+          storageSpec:
+            volumeClaimTemplate:
+              spec:
+                storageClassName: "{{ storage_class }}"
+                accessModes:
+                  - ReadWriteOnce
+                resources:
+                  requests:
+                    storage: "{{ prometheus_storage_size }}"
+        ingress:
+          enabled: "{{ prometheus_ingress_enabled }}"
+          ingressClassName: "{{ prometheus_ingress_class }}"
+          annotations:
+            cert-manager.io/cluster-issuer: "{{ prometheus_cluster_issuer }}"
+          hosts:
+            - "prometheus.{{ domain }}"
+          paths:
+            - /
+          tls:
+            - hosts:
+                - "prometheus.{{ domain }}"
+              secretName: prometheus-tls
+  when: prometheus_enabled | default(false) | bool
+  register: _prometheus_install
+  # Точечное применение: -t prometheus (иначе -t monitoring тянет весь стек).
+  tags: [prometheus]
+
+# ---------------------------------------------------------------------------
+# 2. Grafana
+# ---------------------------------------------------------------------------
+- name: "grafana | Install Grafana via Helm"
+  kubernetes.core.helm:
+    # Helm 4 server-side apply: resources were previously modified
+    # out-of-band by kubectl patch (legacy install.sh), so the field managers
+    # conflict on upgrade. Helm owns these releases; take ownership.
+    force_conflicts: true
+    name: "{{ grafana_release_name }}"
+    chart_ref: "{{ grafana_chart }}"
+    chart_version: "{{ grafana_chart_version }}"
+    release_namespace: "{{ grafana_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+    wait: true
+    timeout: "{{ grafana_helm_timeout }}"
+    values:
+      persistence:
+        enabled: true
+        storageClassName: "{{ storage_class }}"
+        size: "{{ grafana_storage_size }}"
+      ingress:
+        enabled: "{{ grafana_ingress_enabled }}"
+        ingressClassName: "{{ grafana_ingress_class }}"
+        hosts:
+          - "grafana.{{ domain }}"
+        paths:
+          - /
+        annotations:
+          cert-manager.io/cluster-issuer: "{{ grafana_cluster_issuer }}"
+        tls:
+          - hosts:
+              - "grafana.{{ domain }}"
+            secretName: grafana-tls
+      adminUser: "{{ grafana_admin_user }}"
+      adminPassword: "{{ grafana_admin_password }}"
+      datasources:
+        datasources.yaml:
+          apiVersion: 1
+          datasources: "{{ grafana_datasources }}"
+      sidecar:
+        dashboards:
+          enabled: true
+          label: grafana_dashboard
+  when: grafana_enabled | default(false) | bool
+  register: _grafana_install
+  # Точечное применение: -t grafana (иначе -t monitoring тянет весь стек).
+  tags: [grafana]
+
+# ---------------------------------------------------------------------------
+# 2b. Grafana dashboard ConfigMaps (auto-provisioned via sidecar)
+#
+# Applied with `kubectl apply --server-side`: server-side apply does NOT write
+# the `last-applied-configuration` annotation, so the 467KB node-exporter.json
+# stays under the 262144-byte annotation limit that used to reject it.
+# The previous `kubectl create ... || true` never refreshed an existing
+# dashboard and reported `changed` on every run; a sha256 annotation of the
+# source JSON now makes the task report a change only when the file differs.
+# ---------------------------------------------------------------------------
+- name: "grafana | Deploy dashboard ConfigMaps (sidecar auto-import)"
+  ansible.builtin.shell: |
+    set -euo pipefail
+    src="{{ role_path }}/files/dashboards/{{ item }}.json"
+    cm="grafana-dashboard-{{ item }}"
+    ns="{{ grafana_namespace }}"
+    kc="{{ kubeconfig_path }}"
+    want="$(sha256sum "$src" | awk '{print $1}')"
+    have="$(kubectl get configmap "$cm" -n "$ns" --kubeconfig "$kc" \
+      -o jsonpath='{.metadata.annotations.homelab\.io/dashboard-sha}' 2>/dev/null || true)"
+    if [ "$have" = "$want" ]; then
+      echo "noop"
+    else
+      kubectl create configmap "$cm" -n "$ns" --kubeconfig "$kc" \
+        --from-file="$src" --dry-run=client -o yaml \
+      | kubectl apply --server-side --force-conflicts --kubeconfig "$kc" -f - >/dev/null
+      kubectl annotate configmap "$cm" -n "$ns" --kubeconfig "$kc" \
+        "homelab.io/dashboard-sha=$want" --overwrite >/dev/null
+      echo "changed"
+    fi
+    kubectl label configmap "$cm" -n "$ns" --kubeconfig "$kc" \
+      grafana_dashboard=1 --overwrite >/dev/null
+  register: _grafana_cm
+  changed_when: "_grafana_cm.stdout | trim == 'changed'"
+  loop:
+    - k8s-cluster
+    - node-exporter
+    - cert-manager
+    - longhorn
+    - pve-exporter
+  when: grafana_enabled | default(false) | bool
+  tags: [grafana_dashboards, longhorn_dashboard, pve_exporter_dashboard, monitoring]
+
+# ---------------------------------------------------------------------------
+# 3. Loki (Single Binary mode)
+# ---------------------------------------------------------------------------
+- name: "loki | Install Loki via Helm"
+  kubernetes.core.helm:
+    # Helm 4 server-side apply: resources were previously modified
+    # out-of-band by kubectl patch (legacy install.sh), so the field managers
+    # conflict on upgrade. Helm owns these releases; take ownership.
+    force_conflicts: true
+    name: "{{ loki_release_name }}"
+    chart_ref: "{{ loki_chart }}"
+    chart_version: "{{ loki_chart_version }}"
+    release_namespace: "{{ loki_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+    wait: true
+    timeout: "{{ loki_helm_timeout }}"
+    values:
+      loki:
+        commonConfig:
+          replication_factor: 1
+        storage:
+          type: filesystem
+        # Retention: Loki без него хранит логи вечно и забивает 10Gi-том.
+        # 336h = 14 дней — столько же, сколько Prometheus.
+        limits_config:
+          retention_period: 336h
+        compactor:
+          retention_enabled: true
+          delete_request_store: filesystem
+        schemaConfig:
+          configs:
+            - from: "2024-01-01"
+              store: tsdb
+              object_store: filesystem
+              schema: v13
+              index:
+                prefix: loki_index_
+                period: 24h
+      deploymentMode: SingleBinary
+      singleBinary:
+        replicas: 1
+      read:
+        replicas: 0
+      write:
+        replicas: 0
+      backend:
+        replicas: 0
+      # promtail и loki-canary — DaemonSet'ы: обязаны работать и на storage-нодах
+      # после их тейна node.longhorn.io/role=storage:NoSchedule.
+      # Без tolerations они не сядут на storage и логи оттуда пропадут.
+      promtail:
+        tolerations: "{{ storage_node_tolerations }}"
+      lokiCanary:
+        tolerations: "{{ storage_node_tolerations }}"
+      ingress:
+        enabled: "{{ loki_ingress_enabled }}"
+        ingressClassName: "{{ loki_ingress_class }}"
+        annotations:
+          cert-manager.io/cluster-issuer: "{{ loki_cluster_issuer }}"
+        hosts:
+          - "loki.{{ domain }}"
+        tls:
+          - hosts:
+              - "loki.{{ domain }}"
+            secretName: loki-tls
+      chunksCache:
+        enabled: false
+      resultsCache:
+        enabled: false
+  when: loki_enabled | default(false) | bool
+  register: _loki_install
+  # Точечное применение: -t loki (иначе -t monitoring тянет весь стек).
+  tags: [loki]
+
+# promtail — отдельный Helm-релиз, не часть чарта loki. Он был поставлен руками
+# и жил вне IaC: у релиза `tolerations: []`, а на DaemonSet их допатчили
+# kubectl'ом, поэтому любой `helm upgrade` выкинул бы promtail со storage-нод.
+# Здесь релиз описывается полностью и становится идемпотентным.
+- name: "promtail | Install promtail via Helm"
+  kubernetes.core.helm:
+    # Helm 4 + SSA: часть полей (tolerations) правилась kubectl patch — без
+    # force_conflicts апгрейд упадёт на конфликте field manager'ов.
+    force_conflicts: true
+    name: "{{ promtail_release_name }}"
+    chart_ref: "{{ promtail_chart }}"
+    chart_version: "{{ promtail_chart_version }}"
+    release_namespace: "{{ loki_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+    wait: true
+    timeout: "{{ loki_helm_timeout }}"
+    values:
+      config:
+        clients:
+          - url: "http://loki-gateway.{{ loki_namespace }}.svc.cluster.local/loki/api/v1/push"
+            tenant_id: online-boutique
+        snippets:
+          extraRelabelConfigs:
+            - action: keep
+              # traefik/auth-proxy — ради access-логов ingress и решений
+              # auth-proxy (LAN/внешний клиент). Без них история обращений
+              # к кластеру отсутствует полностью.
+              regex: online-boutique|traefik|auth-proxy
+              source_labels:
+                - __meta_kubernetes_namespace
+      resources:
+        requests:
+          cpu: 50m
+          memory: 64Mi
+        limits:
+          cpu: 200m
+          memory: 128Mi
+      tolerations: "{{ storage_node_tolerations }}"
+      # /ready в promtail 3.5 отвечает 500, если набор tail-целей пуст
+      # ("Unable to find any logs to tail"). Tails только namespace
+      # online-boutique|traefik|auth-proxy, а на storage-нодах таких подов нет —
+      # под навсегда оставался NotReady, из чего росли KubePodNotReady x3 и
+      # KubeDaemonSetRolloutStuck. Ноль целей — нормальное состояние
+      # (files_active_total=0), поэтому проверяем порт, а не содержимое.
+      # httpGet: null обязателен: values мержатся с дефолтами чарта.
+      readinessProbe:
+        httpGet: null
+        tcpSocket:
+          port: http-metrics
+        initialDelaySeconds: 10
+        periodSeconds: 10
+        timeoutSeconds: 1
+        failureThreshold: 5
+  when: loki_enabled | default(false) | bool
+  tags: [promtail, loki]
+
+# ---------------------------------------------------------------------------
+# 4. Victoria Metrics Cluster
+# ---------------------------------------------------------------------------
+- name: "victoria-metrics | Install Victoria Metrics Cluster"
+  kubernetes.core.helm:
+    # Helm 4 server-side apply: resources were previously modified
+    # out-of-band by kubectl patch (legacy install.sh), so the field managers
+    # conflict on upgrade. Helm owns these releases; take ownership.
+    force_conflicts: true
+    name: "{{ victoria_metrics_release_name }}"
+    chart_ref: "{{ victoria_metrics_chart }}"
+    chart_version: "{{ victoria_metrics_chart_version }}"
+    release_namespace: "{{ victoria_metrics_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+    wait: true
+    timeout: "{{ victoria_metrics_helm_timeout }}"
+    # Значения сверены с шаблонами чарта victoria-metrics-cluster 0.56.0:
+    #   - диска требуют только vmstorage (vmselect — кэш в emptyDir,
+    #     vminsert — роутер). Ключа `storage` в чарте нет, персистентность —
+    #     только через `persistentVolume`.
+    #   - ingress не верхнеуровневый: он есть у каждого компонента отдельно.
+    #     UI отдаёт vmselect по /select/0/vmui/.
+    values:
+      vmselect:
+        replicaCount: 1
+        persistentVolume:
+          enabled: false
+        # Без dedup реплики vmstorage дают в графиках по две точки на серию.
+        extraArgs:
+          dedup.minScrapeInterval: "15s"
+        ingress:
+          enabled: "{{ victoria_metrics_ingress_enabled }}"
+          ingressClassName: "{{ victoria_metrics_ingress_class }}"
+          annotations:
+            cert-manager.io/cluster-issuer: "{{ victoria_metrics_cluster_issuer }}"
+          hosts:
+            - name: "victoria-metrics.{{ domain }}"
+              path:
+                - /
+              port: http
+          tls:
+            - hosts:
+                - "victoria-metrics.{{ domain }}"
+              secretName: victoria-metrics-tls
+        serviceMonitor:
+          enabled: true
+          extraLabels:
+            release: prometheus
+      vminsert:
+        replicaCount: 1
+        extraArgs:
+          replicationFactor: "{{ vmstorage_replicas }}"
+        serviceMonitor:
+          enabled: true
+          extraLabels:
+            release: prometheus
+      vmstorage:
+        replicaCount: "{{ vmstorage_replicas }}"
+        retentionPeriod: "{{ vmstorage_retention }}"
+        persistentVolume:
+          enabled: true
+          storageClassName: "{{ vmstorage_storage_class }}"
+          size: "{{ vmstorage_storage_size }}"
+        # Реплики vmstorage должны жить на разных нодах: иначе падение одной ноды
+        # уносит оба экземпляра и запись (replicationFactor=2) встаёт.
+        affinity:
+          podAntiAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+              - topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: victoria-metrics-cluster
+                    app.kubernetes.io/component: vmstorage
+        # Не даёт drain'у снести обе реплики одновременно.
+        podDisruptionBudget:
+          enabled: true
+          maxUnavailable: 1
+        serviceMonitor:
+          enabled: true
+          extraLabels:
+            release: prometheus
+  when: victoria_metrics_enabled | default(false) | bool
+  register: _vm_install
+  # Точечное применение: -t victoria_metrics (иначе -t monitoring тянет весь стек).
+  tags: [victoria_metrics]
+
+# ---------------------------------------------------------------------------
+# 5. OpenTelemetry Collector
+# ---------------------------------------------------------------------------
+- name: "otel-collector | Install OpenTelemetry Collector"
+  kubernetes.core.helm:
+    # Helm 4 server-side apply: resources were previously modified
+    # out-of-band by kubectl patch (legacy install.sh), so the field managers
+    # conflict on upgrade. Helm owns these releases; take ownership.
+    force_conflicts: true
+    name: "{{ otel_release_name }}"
+    chart_ref: "{{ otel_chart }}"
+    chart_version: "{{ otel_chart_version }}"
+    release_namespace: "{{ otel_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+    wait: true
+    timeout: "{{ otel_helm_timeout }}"
+    values:
+      mode: deployment
+      image:
+        repository: otel/opentelemetry-collector-contrib
+        tag: 0.121.0
+      config:
+        receivers:
+          otlp:
+            protocols:
+              grpc:
+                endpoint: 0.0.0.0:4317
+              http:
+                endpoint: 0.0.0.0:4318
+        processors:
+          batch:
+            timeout: 10s
+        exporters:
+          debug:
+            verbosity: detailed
+        service:
+          pipelines:
+            traces:
+              receivers: [otlp]
+              processors: [batch]
+              exporters: [debug]
+            metrics:
+              receivers: [otlp]
+              processors: [batch]
+              exporters: [debug]
+            logs:
+              receivers: [otlp]
+              processors: [batch]
+              exporters: [debug]
+  when: otel_collector_enabled | default(false) | bool
+  register: _otel_install
+  # Точечное применение: -t otel (иначе -t monitoring тянет весь стек).
+  tags: [otel]
+
+# ---------------------------------------------------------------------------
+# 6. Uptime Kuma
+# ---------------------------------------------------------------------------
+- name: "uptime-kuma | Install Uptime Kuma"
+  kubernetes.core.helm:
+    # Helm 4 server-side apply: resources were previously modified
+    # out-of-band by kubectl patch (legacy install.sh), so the field managers
+    # conflict on upgrade. Helm owns these releases; take ownership.
+    force_conflicts: true
+    name: "{{ uptime_kuma_release_name }}"
+    chart_ref: "{{ uptime_kuma_chart }}"
+    chart_version: "{{ uptime_kuma_chart_version }}"
+    release_namespace: "{{ uptime_kuma_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+    wait: true
+    timeout: "{{ uptime_kuma_helm_timeout }}"
+    values:
+      ingress:
+        enabled: "{{ uptime_kuma_ingress_enabled }}"
+        ingressClassName: "{{ uptime_kuma_ingress_class }}"
+        annotations:
+          cert-manager.io/cluster-issuer: "{{ uptime_kuma_cluster_issuer }}"
+        hosts:
+          - host: "uptime-kuma.{{ domain }}"
+            paths:
+              - path: /
+                pathType: Prefix
+        tls:
+          - hosts:
+              - "uptime-kuma.{{ domain }}"
+            secretName: uptime-kuma-tls
+      # NOTE: chart 4.1.0 uses the `volume.*` keys for the PVC (not
+      # `persistence.*`). The PVC is legacy-created (5Gi, longhorn-2rep); keep
+      # size/class matching it or helm downgrades the claim to 4Gi default.
+      volume:
+        enabled: true
+        size: "{{ uptime_kuma_storage_size }}"
+        storageClassName: "{{ uptime_kuma_storage_class | default('longhorn-2rep') }}"
+      # Do NOT use chart `podLabels` here: it renders into the immutable
+      # spec.selector.matchLabels (see chart deployment.yaml) and helm SSA then
+      # fails. The trivy-operator skip label is applied to the pod template
+      # only by the merge task below (05-monitoring.yml, "label uptime-kuma").
+      # One replica on an RWO PVC: RollingUpdate blocks the incoming pod on
+      # Multi-Attach until the old one leaves, so a rollout hangs forever.
+      # Recreate (like DocuWiki) lets the pod restart cleanly.
+      strategy:
+        type: Recreate
+  when: uptime_kuma_enabled | default(false) | bool
+  register: _uptime_kuma_install
+  # Точечное применение: -t uptime_kuma (иначе -t monitoring тянет весь стек).
+  tags: [uptime_kuma]
+
+# Trivy-operator v0.32 skips a workload only when it carries a label from
+# trivyOperator.skipResourceByLabels (it has NO per-workload skip annotation,
+# so a trivy.skip=true annotation is ignored). uptime-kuma's image yields a
+# ~2.2 MiB VulnerabilityReport — above the apiserver->etcd 2 MiB write cap —
+# so scanning it can never persist a report and would hot-loop. The label must
+# be on the pod template (the ReplicaSet inherits it; SkipProcessing reads the
+# workload's labels): apply it via merge on template.metadata only, because the
+# chart's podLabels would touch the immutable selector. Helm SSA does not own
+# this label key, so helm upgrades leave it in place. See docs/SERVICES.md.
+- name: "uptime-kuma | Label pod template for trivy-operator skip"
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: patched
+    definition:
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: "{{ uptime_kuma_release_name }}"
+        namespace: "{{ uptime_kuma_namespace }}"
+      spec:
+        template:
+          metadata:
+            labels:
+              trivy-operator.aquasecurity.github.io/ignore-scan: "true"
+  when: uptime_kuma_enabled | default(false) | bool
+  tags: [uptime_kuma]
+
+# -------- cert-exporter (x509 certificate expiry monitoring) --------
+- name: "cert-exporter | Install via OCI Helm chart (DaemonSet)"
+  kubernetes.core.helm:
+    # Helm 4 server-side apply: resources were previously modified
+    # out-of-band by kubectl patch (legacy install.sh), so the field managers
+    # conflict on upgrade. Helm owns these releases; take ownership.
+    force_conflicts: true
+    name: cert-exporter
+    chart_ref: oci://quay.io/enix/charts/x509-certificate-exporter
+    chart_version: "{{ cert_exporter_chart_version }}"
+    release_namespace: "{{ cert_exporter_namespace | default('monitoring') }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+    wait: true
+    timeout: "{{ cert_exporter_helm_timeout }}"
+    values:
+      secretsExporter:
+        enabled: true
+      prometheusServiceMonitor:
+        create: true
+      prometheusRules:
+        create: true
+  when: cert_exporter_enabled | default(false) | bool
+  register: _cert_exporter_install
+  # Точечное применение: -t cert_exporter (иначе -t monitoring тянет весь стек).
+  tags: [cert_exporter]
+  # quay.io answers with TCP timeouts now and then; the OCI pull is the only
+  # network-dependent step of this play, so retry instead of failing a run.
+  retries: 5
+  delay: 20
+  until: _cert_exporter_install is success
+
+# ---------------------------------------------------------------------------
+# 8. pve_exporter (Proxmox VE metrics exporter)
+# ---------------------------------------------------------------------------
+- name: "pve-exporter | Create Secret with Proxmox credentials"
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_path }}"
+    namespace: "{{ pve_exporter_namespace }}"
+    state: present
+    definition:
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: proxmox-creds
+      type: Opaque
+      stringData:
+        username: "{{ pve_exporter_pve_user }}"
+        password: "{{ pve_exporter_pve_password }}"
+  when: pve_exporter_enabled | default(false) | bool
+  tags: [pve_exporter, monitoring]
+
+- name: "pve-exporter | Create ConfigMap with pve exporter config"
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_path }}"
+    namespace: "{{ pve_exporter_namespace }}"
+    api_version: v1
+    kind: ConfigMap
+    name: pve-exporter-config
+    state: present
+    definition:
+      data:
+        pve.yml: |
+          default:
+            user: "{{ pve_exporter_pve_user }}"
+            password: "{{ pve_exporter_pve_password }}"
+            verify_ssl: {{ pve_exporter_verify_ssl | lower }}
+            # NOTE: The PVE host is passed per-scrape via the ServiceMonitor
+            # relabeling `__param_target` (query param `?target=`). The
+            # exporter calls ProxmoxAPI(host, **config), so an `url` key here
+            # would be an unexpected keyword argument (TypeError). PVE API
+            # port 8006 is the proxmoxer default for the "PVE" service.
+  when: pve_exporter_enabled | default(false) | bool
+  tags: [pve_exporter, monitoring]
+
+- name: "pve-exporter | Create Deployment"
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_path }}"
+    namespace: "{{ pve_exporter_namespace }}"
+    api_version: apps/v1
+    kind: Deployment
+    name: "{{ pve_exporter_deployment_name }}"
+    state: present
+    definition:
+      spec:
+        replicas: 1
+        selector:
+          matchLabels:
+            app: pve-exporter
+        template:
+          metadata:
+            labels:
+              app: pve-exporter
+          spec:
+            containers:
+              - name: pve-exporter
+                image: "{{ pve_exporter_image }}"
+                # Образ нарочно без тега (upstream публикует :latest), а для
+                # :latest Kubernetes по умолчанию ставит imagePullPolicy: Always.
+                # Registry с нод недоступен (dockerhub.timeweb.cloud — DNS
+                # timeout), поэтому Always ломал любой переезд пода: образ на
+                # ноде есть, но containerd всё равно идёт в сеть и падает в
+                # ImagePullBackOff. Образ предзагружен на все 9 нод.
+                imagePullPolicy: IfNotPresent
+                ports:
+                  - containerPort: "{{ pve_exporter_container_port }}"
+                    name: http-metrics
+                args:
+                  - "--config.file=/etc/pve_exporter/pve.yml"
+                volumeMounts:
+                  - name: config
+                    mountPath: /etc/pve_exporter
+                    readOnly: true
+                  - name: creds
+                    mountPath: /etc/pve_exporter/creds
+                    readOnly: true
+                resources:
+                  requests:
+                    cpu: 100m
+                    memory: 128Mi
+                  limits:
+                    # 500m throttled 25% of CFS periods while the exporter only
+                    # averaged 11m: scraping the PVE API bursts. The metrics
+                    # collection itself is latency-sensitive (HTTP scrape
+                    # timeout), so keep a generous ceiling.
+                    cpu: 1
+                    memory: 256Mi
+            volumes:
+              - name: config
+                configMap:
+                  name: pve-exporter-config
+              - name: creds
+                secret:
+                  secretName: proxmox-creds
+  when: pve_exporter_enabled | default(false) | bool
+  tags: [pve_exporter, monitoring]
+
+- name: "pve-exporter | Create Service"
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_path }}"
+    namespace: "{{ pve_exporter_namespace }}"
+    api_version: v1
+    kind: Service
+    name: "{{ pve_exporter_service_name }}"
+    state: present
+    definition:
+      metadata:
+        labels:
+          app: pve-exporter
+      spec:
+        selector:
+          app: pve-exporter
+        ports:
+          - name: http-metrics
+            protocol: TCP
+            port: "{{ pve_exporter_container_port }}"
+            targetPort: "{{ pve_exporter_container_port }}"
+  when: pve_exporter_enabled | default(false) | bool
+  tags: [pve_exporter, monitoring]
+
+- name: "pve-exporter | Create ServiceMonitor"
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_path }}"
+    namespace: "{{ pve_exporter_namespace }}"
+    api_version: monitoring.coreos.com/v1
+    kind: ServiceMonitor
+    name: pve-exporter
+    state: present
+    definition:
+      metadata:
+        labels:
+          release: prometheus
+      spec:
+        selector:
+          matchLabels:
+            app: pve-exporter
+        endpoints:
+          - port: http-metrics
+            path: /pve
+            interval: 30s
+            scrapeTimeout: 10s
+            relabelings:
+              - sourceLabels: []
+                targetLabel: __param_target
+                replacement: "{{ pve_exporter_target_host }}"
+              - targetLabel: nodename
+                replacement: "{{ pve_exporter_target_hostname }}"
+              - targetLabel: job
+                replacement: pve-exporter
+  when: pve_exporter_enabled | default(false) | bool
+  tags: [pve_exporter, monitoring]
+
+# ---------------------------------------------------------------------------
+# 9. cert-manager ServiceMonitor (expose cert-manager controller metrics to Prometheus)
+#     cert-manager listens on port 9402 (tcp-prometheus-servicemonitor) in cert-manager ns
+# ---------------------------------------------------------------------------
+- name: "prometheus | Create ServiceMonitor for cert-manager"
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_path }}"
+    namespace: "{{ prometheus_namespace }}"
+    api_version: monitoring.coreos.com/v1
+    kind: ServiceMonitor
+    name: cert-manager
+    state: present
+    definition:
+      metadata:
+        labels:
+          release: prometheus
+      spec:
+        namespaceSelector:
+          matchNames:
+            - cert-manager
+        selector:
+          matchLabels:
+            app.kubernetes.io/component: controller
+            app.kubernetes.io/instance: cert-manager
+            app.kubernetes.io/name: cert-manager
+        endpoints:
+          - port: tcp-prometheus-servicemonitor
+            interval: 30s
+            scrapeTimeout: 10s
+  when: prometheus_enabled | default(false) | bool
+  tags: [cert_manager_servicemonitor, monitoring]
+
+# ---------------------------------------------------------------------------
+# 10. Longhorn ServiceMonitor (expose Longhorn manager metrics to Prometheus)
+#     longhorn-manager listens on port 9500 (manager) in longhorn-system ns
+# ---------------------------------------------------------------------------
+- name: "prometheus | Create ServiceMonitor for Longhorn"
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_path }}"
+    namespace: "{{ prometheus_namespace }}"
+    api_version: monitoring.coreos.com/v1
+    kind: ServiceMonitor
+    name: longhorn-manager
+    state: present
+    definition:
+      metadata:
+        labels:
+          release: prometheus
+      spec:
+        namespaceSelector:
+          matchNames:
+            - longhorn-system
+        selector:
+          matchLabels:
+            app: longhorn-manager
+        endpoints:
+          - port: manager
+            interval: 30s
+            scrapeTimeout: 10s
+            relabelings:
+              - action: replace
+                sourceLabels:
+                  - __meta_kubernetes_pod_node
+                targetLabel: node
+              - action: replace
+                sourceLabels:
+                  - __meta_kubernetes_pod_ready
+                targetLabel: pod_ready
+  when: prometheus_enabled | default(false) | bool
+  tags: [longhorn_servicemonitor, monitoring]
+
+# ---------------------------------------------------------------------------
+# Fluent Bit -> OpenSearch
+#
+# Second, independent log path: promtail keeps writing to Loki, Fluent Bit
+# writes the same container logs (all namespaces) to OpenSearch. Nothing is
+# shared between the two, so a broken shipper cannot take the other down.
+# ---------------------------------------------------------------------------
+- name: "logging | Ensure {{ fluent_bit_namespace }} namespace exists"
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_path }}"
+    name: "{{ fluent_bit_namespace }}"
+    api_version: v1
+    kind: Namespace
+    state: present
+  when: fluent_bit_enabled | default(false) | bool
+  tags: [logging, fluent_bit]
+
+- name: "logging | Render OpenSearch credentials for Fluent Bit"
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+    definition:
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: "{{ fluent_bit_auth_secret }}"
+        namespace: "{{ fluent_bit_namespace }}"
+      type: Opaque
+      stringData:
+        username: admin
+        password: "{{ opensearch_admin_password }}"
+  no_log: true
+  when: fluent_bit_enabled | default(false) | bool
+  tags: [logging, fluent_bit]
+
+- name: "logging | Install Fluent Bit (DaemonSet) via Helm"
+  kubernetes.core.helm:
+    force_conflicts: true
+    name: "{{ fluent_bit_release_name }}"
+    chart_ref: "{{ fluent_bit_chart }}"
+    chart_version: "{{ fluent_bit_chart_version }}"
+    release_namespace: "{{ fluent_bit_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+    wait: true
+    timeout: "{{ fluent_bit_helm_timeout }}"
+    values:
+      kind: DaemonSet
+      flush: 5
+      logLevel: warn
+      # Credentials are read from the secret above; the config file only sees
+      # variable names, so nothing secret lands in the rendered ConfigMap.
+      env:
+        - name: OPENSEARCH_HOST
+          value: "{{ opensearch_logs_service }}.{{ opensearch_logs_namespace }}.svc.cluster.local"
+        - name: OPENSEARCH_USER
+          valueFrom:
+            secretKeyRef:
+              name: "{{ fluent_bit_auth_secret }}"
+              key: username
+        - name: OPENSEARCH_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: "{{ fluent_bit_auth_secret }}"
+              key: password
+      config:
+        service: |
+          [SERVICE]
+              Daemon Off
+              Flush 5
+              Log_Level warn
+              Parsers_File /fluent-bit/etc/parsers.conf
+              Parsers_File /fluent-bit/etc/conf/custom_parsers.conf
+              HTTP_Server On
+              HTTP_Listen 0.0.0.0
+              HTTP_Port 2020
+              Health_Check On
+        inputs: |
+          [INPUT]
+              Name tail
+              Path /var/log/containers/*.log
+              multiline.parser cri
+              Tag kube.*
+              Mem_Buf_Limit 10MB
+              Skip_Long_Lines On
+              Refresh_Interval 10
+              # On the host's /var/log (already a hostPath) so a restart does
+              # not re-ship every container log from the beginning.
+              DB /var/log/flb-k8s-tail.db
+              DB.Sync Normal
+        filters: |
+          [FILTER]
+              Name kubernetes
+              Match kube.*
+              Merge_Log On
+              # Merged JSON goes under one key instead of the record root.
+              # Without this, `time` is an epoch number in some apps and an
+              # RFC3339 string in Traefik's access log, and OpenSearch rejects
+              # every document whose type does not match the dynamic mapping.
+              Merge_Log_Key k8s_json
+              # Keep the raw line: Discover still shows the original record.
+              Keep_Log On
+              K8S-Logging.Parser On
+              K8S-Logging.Exclude On
+        outputs: |
+          [OUTPUT]
+              Name opensearch
+              Match kube.*
+              Host ${OPENSEARCH_HOST}
+              Port {{ opensearch_logs_port }}
+              TLS On
+              # Traffic stays inside the namespace; the security plugin's
+              # certificate is self-signed by the node.
+              TLS.Verify Off
+              HTTP_User ${OPENSEARCH_USER}
+              HTTP_Passwd ${OPENSEARCH_PASSWORD}
+              Suppress_Type_Name On
+              Logstash_Format On
+              Logstash_Prefix {{ opensearch_logs_index_prefix }}
+              Logstash_DateFormat %Y.%m.%d
+              Retry_Limit False
+              Trace_Error On
+      resources:
+        requests:
+          cpu: 50m
+          memory: 64Mi
+        limits:
+          cpu: 200m
+          memory: 128Mi
+      tolerations: "{{ storage_node_tolerations }}"
+  when: fluent_bit_enabled | default(false) | bool
+  tags: [logging, fluent_bit]
+
+- name: "logging | Apply OpenSearch index template, ISM policy and Dashboards"
+  ansible.builtin.command:
+    argv:
+      - python3
+      - "{{ playbook_dir }}/../../scripts/opensearch-logs-setup.py"
+  environment:
+    OPENSEARCH_URL: "https://opensearch.{{ domain }}"
+    DASHBOARDS_URL: "https://opensearch-dashboards.{{ domain }}"
+    INGRESS_IP: "{{ ingress_lb_ip }}"
+    OPENSEARCH_USER: admin
+    OPENSEARCH_PASSWORD: "{{ opensearch_admin_password }}"
+    INDEX_PREFIX: "{{ opensearch_logs_index_prefix }}"
+    RETENTION_DAYS: "{{ opensearch_logs_retention_days | string }}"
+  register: _opensearch_logs_setup
+  changed_when: "'CHANGED' in _opensearch_logs_setup.stdout"
+  no_log: true
+  when: fluent_bit_enabled | default(false) | bool
+  tags: [logging, fluent_bit]

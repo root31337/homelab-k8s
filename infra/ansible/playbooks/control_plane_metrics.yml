@@ -1,0 +1,170 @@
+---
+# =============================================================================
+# Control-plane metrics endpoints (etcd / controller-manager / scheduler / kube-proxy)
+#
+# kubeadm defaults bind every control-plane metrics endpoint to loopback and
+# kube-proxy ships with metrics disabled:
+#
+#   etcd                    --listen-metrics-urls=http://127.0.0.1:2381
+#   kube-controller-manager --bind-address=127.0.0.1     (:10257)
+#   kube-scheduler          --bind-address=127.0.0.1     (:10259)
+#   kube-proxy              metricsBindAddress: ""       (:10249 off)
+#
+# Prometheus runs in-cluster and scrapes the node IPs, so all four jobs were
+# permanently down. That produced 21 alerts, none of them a real failure:
+#
+#   up{job="kube-etcd"} == 0                -> etcdMembersDown, etcdInsufficientMembers
+#   up{job="kube-controller-manager"} == 0  -> KubeControllerManagerInstanceUnreachable
+#   up{job="kube-scheduler"} == 0           -> KubeSchedulerInstanceUnreachable
+#   up{job="kube-proxy"} == 0               -> KubeProxyInstanceUnreachable
+#   + one TargetDown per job
+#
+# etcd itself was healthy the whole time (3/3 members, one leader, ~15ms commit).
+#
+# What this does:
+#   1. masters, SERIAL (one etcd member at a time -> quorum is never at risk):
+#      rewrite the static pod manifests so etcd metrics listen on the node IP
+#      and cm/scheduler bind their secure port on 0.0.0.0.
+#   2. localhost: kube-proxy ConfigMap metricsBindAddress "" -> 0.0.0.0:10249,
+#      then roll the DaemonSet (rolling, one node at a time).
+#
+# Ports stay inside the LAN (10.0.0.0/24, no host firewall on the nodes).
+# cm/scheduler metrics require bearer-token auth; the Prometheus service
+# account already has nonResourceURLs: /metrics.
+#
+# IMPORTANT: `kubeadm upgrade apply` regenerates /etc/kubernetes/manifests and
+# the kube-proxy ConfigMap, dropping these flags again. Re-run this playbook
+# after every cluster upgrade.
+#
+# Usage (from the ansible/ directory):
+#   ansible-playbook playbooks/control_plane_metrics.yml \
+#     --vault-password-file ~/.vault-password
+#
+# The generated inventory points at a stale temp key; pass the real one:
+#   -e ansible_ssh_private_key_file=$HOME/.ssh/id_rsa
+# =============================================================================
+
+- name: Expose control-plane metrics endpoints on the masters
+  hosts: k8s_master
+  become: true
+  # One master at a time: etcd restarts and loses its leader/peer briefly.
+  # With 3 members, serial processing keeps quorum at 2/3 throughout.
+  serial: 1
+  gather_facts: false
+
+  vars:
+    manifests_dir: /etc/kubernetes/manifests
+    admin_kubeconfig: /etc/kubernetes/admin.conf
+
+  tasks:
+    - name: Wait for a healthy cluster before touching this master
+      ansible.builtin.command:
+        cmd: kubectl --kubeconfig={{ admin_kubeconfig }} get --raw /readyz
+      register: _readyz_before
+      changed_when: false
+      retries: 30
+      delay: 10
+      until: _readyz_before.rc == 0
+
+    - name: Point etcd metrics at the node IP, keeping loopback for the readiness probe
+      ansible.builtin.replace:
+        path: "{{ manifests_dir }}/etcd.yaml"
+        # kubeadm's etcd readinessProbe hits http://127.0.0.1:2381/readyz through
+        # the named "probe-port". Dropping the loopback listener makes the static
+        # pod report Ready=False forever (etcd itself keeps serving on 2379).
+        # etcd accepts a comma-separated list, so expose both: loopback for the
+        # probe, node IP for Prometheus.
+        regexp: '^(\s*-\s+--listen-metrics-urls=).*$'
+        replace: '\g<1>http://127.0.0.1:2381,http://{{ ansible_host }}:2381'
+      register: _etcd_manifest
+
+    - name: Bind controller-manager metrics to all interfaces
+      ansible.builtin.replace:
+        path: "{{ manifests_dir }}/kube-controller-manager.yaml"
+        regexp: '(--bind-address=)127\.0\.0\.1'
+        replace: '\g<1>0.0.0.0'
+      register: _cm_manifest
+
+    - name: Bind scheduler metrics to all interfaces
+      ansible.builtin.replace:
+        path: "{{ manifests_dir }}/kube-scheduler.yaml"
+        regexp: '(--bind-address=)127\.0\.0\.1'
+        replace: '\g<1>0.0.0.0'
+      register: _scheduler_manifest
+
+    # kubelet watches the manifest directory and restarts the static pods by
+    # itself; wait for the new listeners instead of guessing a sleep.
+    - name: Wait for the new metrics listeners
+      ansible.builtin.wait_for:
+        host: "{{ ansible_host }}"
+        port: "{{ item }}"
+        timeout: 180
+      loop:
+        - 2381   # etcd
+        - 10257  # kube-controller-manager
+        - 10259  # kube-scheduler
+
+    - name: Verify the cluster is still healthy after the restart
+      ansible.builtin.command:
+        cmd: kubectl --kubeconfig={{ admin_kubeconfig }} get --raw /readyz
+      register: _readyz_after
+      changed_when: false
+      retries: 30
+      delay: 10
+      until: _readyz_after.rc == 0
+
+    - name: Report what changed on this master
+      ansible.builtin.debug:
+        msg: >-
+          etcd={{ _etcd_manifest.changed }} cm={{ _cm_manifest.changed }}
+          scheduler={{ _scheduler_manifest.changed }}
+
+- name: Enable the kube-proxy metrics listener
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars_files:
+    - ../roles/k8s_apps/defaults/main.yml
+
+  tasks:
+    - name: Read the kube-proxy ConfigMap
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig_path }}"
+        api_version: v1
+        kind: ConfigMap
+        namespace: kube-system
+        name: kube-proxy
+      register: _kube_proxy_cm
+
+    - name: Enable metricsBindAddress in the kube-proxy config
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig_path }}"
+        state: present
+        definition:
+          apiVersion: v1
+          kind: ConfigMap
+          metadata:
+            name: kube-proxy
+            namespace: kube-system
+          data:
+            # metricsBindAddress is ignored when --config is passed, so the
+            # DaemonSet flag is not an option: the config file has to change.
+            config.conf: >-
+              {{ _kube_proxy_cm.resources[0].data['config.conf']
+                 | replace('metricsBindAddress: ""', 'metricsBindAddress: 0.0.0.0:10249') }}
+      register: _kube_proxy_patch
+
+    - name: Roll the kube-proxy DaemonSet so the new config is picked up
+      ansible.builtin.command:
+        cmd: kubectl --kubeconfig={{ kubeconfig_path }} -n kube-system rollout restart daemonset/kube-proxy
+      when: _kube_proxy_patch.changed
+      changed_when: true
+
+    - name: Wait for the kube-proxy rollout to finish
+      ansible.builtin.command:
+        cmd: >-
+          kubectl --kubeconfig={{ kubeconfig_path }} -n kube-system
+          rollout status daemonset/kube-proxy --timeout=300s
+      changed_when: false
+      when: _kube_proxy_patch.changed

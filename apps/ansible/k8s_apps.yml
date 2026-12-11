@@ -1,0 +1,48 @@
+---
+# =============================================================================
+# k8s_apps.yml — Install all Kubernetes applications declaratively
+#
+# Usage:
+#   ansible-playbook ansible/playbooks/k8s_apps.yml
+#
+# With vault secrets:
+#   ansible-playbook ansible/playbooks/k8s_apps.yml \
+#     --vault-password-file ~/.vault_pass
+#
+# Override specific flags:
+#   ansible-playbook ansible/playbooks/k8s_apps.yml \
+#     -e "gitlab_enabled=false keycloak_enabled=true"
+#
+# Syntax check only:
+#   ansible-playbook ansible/playbooks/k8s_apps.yml --syntax-check
+# =============================================================================
+
+- name: Kubernetes Application Deployment
+  hosts: localhost
+  connection: local
+  gather_facts: no
+
+  # Pre-tasks: ensure kubeconfig is available
+  pre_tasks:
+    - name: Include kubeconfig fetch
+      ansible.builtin.include_role:
+        name: k8s_apps
+        tasks_from: fetch_kubeconfig.yml
+      tags: [always]
+
+  # Main role: deploy all applications
+  roles:
+    - role: k8s_apps
+      # Each app install is gated by a boolean variable
+      # Override with: -e "app_name_enabled=false"
+
+  # Post-tasks: summary
+  post_tasks:
+    - name: Display completion message
+      ansible.builtin.debug:
+        msg: |
+          ============================================================
+          K8s Apps deployment complete
+          ============================================================
+          Run 'kubectl get pods --all-namespaces' to verify.
+          Apps are accessible at *.example.com (or your domain).

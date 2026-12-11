@@ -1,0 +1,576 @@
+---
+# =============================================================================
+# Step 9: Security & Access Control Applications
+#
+# Deploys:
+#   - Keycloak (IAM/SSO identity provider)
+#   - Vault (secrets management with auto-unseal)
+#   - Kyverno (Kubernetes native policy engine)
+  #   - Sealed Secrets (encrypt K8s Secrets for GitOps)
+  #   - OpenVAS (vulnerability scanner — raw manifests)
+#
+# Dependencies: cert-manager (Ingress TLS), Longhorn (PVCs), databases (Postgres for Keycloak)
+# =============================================================================
+
+- name: "Include security vars"
+  ansible.builtin.include_vars: security.yml
+  tags: [security, vault, keycloak, sealed-secrets]
+
+# ---------------------------------------------------------------------------
+# 9a. Keycloak
+# ---------------------------------------------------------------------------
+- name: "Keycloak | Deploy via Helm"
+  kubernetes.core.helm:
+    # Helm 4 server-side apply: resources were previously modified
+    # out-of-band by kubectl patch (legacy install.sh), so the field managers
+    # conflict on upgrade. Helm owns these releases; take ownership.
+    force_conflicts: true
+    name: "keycloak"
+    chart_ref: "{{ keycloak_chart_name }}"
+    chart_version: "{{ keycloak_chart_version | default(omit) }}"
+    release_namespace: "{{ k8s_app_namespaces.keycloak }}"
+    create_namespace: true
+    wait: true
+    timeout: "15m"
+    values:
+      image:
+        tag: "{{ keycloak_image_tag }}"
+      replicas: 1
+      args: ["start-dev"]
+      # Chart default was 2 CPU / 2 Gi, far above real use (~8m / 760 Mi).
+      # Root limits trim the node headroom without hurting the IdP. Memory
+      # kept at 1 Gi so a JIT-compiling JVM has room to breathe under load.
+      resources:
+        requests:
+          cpu: 500m
+          memory: 768Mi
+        limits:
+          cpu: 1
+          memory: 1Gi
+      proxy:
+        enabled: true
+        mode: forwarded
+        http:
+          enabled: true
+      ingress:
+        enabled: true
+        ingressClassName: "traefik"
+        annotations:
+          cert-manager.io/cluster-issuer: "letsencrypt-prod"
+        hosts:
+          - host: "{{ keycloak_host }}"
+            paths:
+              - path: "/"
+                pathType: "Prefix"
+        tls:
+          - hosts:
+              - "{{ keycloak_host }}"
+            secretName: "keycloak-tls"
+      postgresql:
+        enabled: false
+      externalDatabase:
+        enabled: true
+        host: "postgres.databases.svc.cluster.local"
+        port: 5432
+        database: "keycloak"
+        user: "keycloak"
+        password: "{{ keycloak_db_password }}"
+      extraEnv: |
+        - name: KC_HOSTNAME
+          value: "{{ keycloak_host }}"
+        - name: JAVA_OPTS_APPEND
+          value: "-Xms512m -Xmx1g"
+  when: keycloak_enabled | default(false) | bool
+  tags: [keycloak, security]
+
+# ---------------------------------------------------------------------------
+# 9b. Vault
+# ---------------------------------------------------------------------------
+# oci://mirror.gcr.io/bitnamicharts/vault rate-limits this network (429
+# TOOMANYREQUESTS on repeated pulls). Prefer the vendored archive (fetched
+# 2026-12-10) so converges are reproducible offline; fall back to OCI if absent.
+- name: "Vault | Check for vendored chart archive"
+  ansible.builtin.stat:
+    path: "{{ role_path }}/files/charts/vault-{{ vault_chart_version }}.tgz"
+  register: _vault_chart_archive
+  tags: [vault, security]
+
+- name: "Vault | Select chart source"
+  ansible.builtin.set_fact:
+    _vault_chart_ref: "{{ _vault_chart_archive.stat.path if _vault_chart_archive.stat.exists else vault_chart_name }}"
+  tags: [vault, security]
+
+- name: "Vault | Deploy via Helm"
+  kubernetes.core.helm:
+    name: "vault"
+    chart_ref: "{{ _vault_chart_ref }}"
+    # For a local vendored archive the version is fixed in the file name; only
+    # pin it when pulling from the OCI registry.
+    chart_version: "{{ '' if _vault_chart_archive.stat.exists else (vault_chart_version | default(omit)) }}"
+    release_namespace: "{{ k8s_app_namespaces.vault }}"
+    create_namespace: true
+    wait: true
+    timeout: "15m"
+    # Helm v4 enables server-side apply by default. The vault-k8s injector
+    # rewrites .webhooks[name="vault.hashicorp.com"].clientConfig.caBundle in
+    # the MutatingWebhookConfiguration at runtime, which creates a field-manager
+    # conflict on every upgrade. force_conflicts lets helm take ownership again.
+    force_conflicts: true
+    values:
+      global:
+        enabled: true
+        security:
+          allowInsecureImages: true
+      server:
+        image:
+          registry: "{{ vault_image_registry | default('docker.io') }}"
+          repository: "{{ vault_image_repository }}"
+          tag: "{{ vault_image_tag }}"
+        containerSecurityContext: "{{ vault_container_security_context }}"
+        podSecurityContext: "{{ vault_pod_security_context | default(omit) }}"
+        service:
+          enabled: true
+        # bitnami/vault >=1.x reads server.ingress.hostname (not hosts/extraHosts).
+        # tls is a bool there; extraTls lets us keep the explicit "vault-tls" secret name.
+        ingress:
+          enabled: true
+          hostname: "{{ vault_host }}"
+          pathType: "Prefix"
+          ingressClassName: "traefik"
+          annotations:
+            cert-manager.io/cluster-issuer: "letsencrypt-prod"
+          tls: false
+          extraTls:
+            - hosts:
+                - "{{ vault_host }}"
+              secretName: "vault-tls"
+      injector:
+        enabled: true
+        image:
+          registry: "{{ vault_image_registry | default('docker.io') }}"
+          repository: "{{ vault_injector_image_repository | default('hashicorp/vault-k8s') }}"
+          tag: "{{ vault_injector_image_tag | default('1.7.5') }}"
+        affinity: {}
+        ha:
+          enabled: false
+        dataStorage:
+          enabled: true
+          size: "{{ vault_pvc_size }}"
+          storageClass: "{{ storage_class }}"
+        service:
+          enabled: true
+        resources:
+          requests:
+            cpu: "100m"
+            memory: "64Mi"
+          limits:
+            cpu: "300m"
+            memory: "256Mi"
+      ui:
+        enabled: true
+        serviceType: "ClusterIP"
+  when: vault_enabled | default(false) | bool
+  tags: [vault, security]
+
+- name: "Vault | Wait for vault-server-0 pod"
+  kubernetes.core.k8s_info:
+    kind: Pod
+    name: vault-server-0
+    namespace: "{{ k8s_app_namespaces.vault }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+  register: vault_pod
+  retries: 30
+  delay: 10
+  until: vault_pod.resources | length > 0 and vault_pod.resources[0].status.phase == "Running"
+  when: vault_enabled | default(false) | bool
+  tags: [vault, security]
+
+- name: "Vault | Check initialization state"
+  ansible.builtin.shell: |
+    kubectl exec -n {{ k8s_app_namespaces.vault }} vault-server-0 -- \
+      vault status -format=json
+  args:
+    executable: /bin/bash
+  environment:
+    KUBECONFIG: "{{ kubeconfig_path }}"
+  register: vault_status_check
+  changed_when: false
+  failed_when: false
+  when: vault_enabled | default(false) | bool
+  tags: [vault, security]
+
+- name: "Vault | Set initialized fact"
+  ansible.builtin.set_fact:
+    vault_is_initialized: >-
+      {{ vault_status_check.stdout | length > 0
+         and (vault_status_check.stdout | from_json).initialized | default(false) }}
+  when: vault_enabled | default(false) | bool
+  tags: [vault, security]
+
+- name: "Vault | Initialize vault-server-0 (generate unseal key and root token)"
+  ansible.builtin.shell: |
+    set -o pipefail
+    kubectl exec -n {{ k8s_app_namespaces.vault }} vault-server-0 -- \
+      vault operator init -key-shares=1 -key-threshold=1 -format=json 2>/dev/null
+  args:
+    executable: /bin/bash
+  environment:
+    KUBECONFIG: "{{ kubeconfig_path }}"
+  register: vault_init
+  changed_when: false
+  when:
+    - vault_enabled | default(false) | bool
+    - vault_is_initialized is defined
+    - not vault_is_initialized
+  tags: [vault, security]
+
+- name: "Vault | Parse unseal keys from init output"
+  ansible.builtin.set_fact:
+    vault_unseal_key: "{{ (vault_init.stdout | from_json).unseal_keys_b64[0] }}"
+    vault_root_token: "{{ (vault_init.stdout | from_json).root_token }}"
+  when:
+    - vault_enabled | default(false) | bool
+    - vault_is_initialized is defined
+    - not vault_is_initialized
+  tags: [vault, security]
+
+- name: "Vault | Unseal vault-server-0 (idempotent, survives pod restarts)"
+  ansible.builtin.shell: |
+    set -o pipefail
+    kubectl exec -n {{ k8s_app_namespaces.vault }} vault-server-0 -- \
+      vault operator unseal "{{ _vault_unseal_key }}"
+  args:
+    executable: /bin/bash
+  environment:
+    KUBECONFIG: "{{ kubeconfig_path }}"
+  vars:
+    # Fresh init registers vault_unseal_key; otherwise use the persisted key
+    # from vault-encrypted vars/security.yml (Vault is shamir-sealed after
+    # every pod restart and never auto-unseals).
+    _vault_unseal_key: "{{ vault_unseal_key | default(vault_unseal_key_b64 | default('')) }}"
+  register: vault_unseal
+  # Guarded by the sealed check above, so reaching here is always a change.
+  changed_when: true
+  when:
+    - vault_enabled | default(false) | bool
+    - _vault_unseal_key | length > 0
+    - vault_status_check.stdout | length > 0
+    - (vault_status_check.stdout | from_json).sealed | default(false)
+  no_log: true
+  tags: [vault, security]
+
+- name: "Vault | Write vault-credentials.txt to persistent file"
+  ansible.builtin.copy:
+    content: |
+      Vault Unseal Key: {{ vault_unseal_key | default('') }}
+      Vault Root Token: {{ vault_root_token | default('') }}
+    dest: "{{ vault_credentials_file }}"
+    mode: "0600"
+  no_log: true
+  when:
+    - vault_enabled | default(false) | bool
+    - vault_root_token is defined
+  tags: [vault, security]
+
+# ---------------------------------------------------------------------------
+# 9c. Kyverno
+# ---------------------------------------------------------------------------
+- name: "Kyverno | Deploy via Helm"
+  kubernetes.core.helm:
+    # Helm 4 server-side apply: resources were previously modified
+    # out-of-band by kubectl patch (legacy install.sh), so the field managers
+    # conflict on upgrade. Helm owns these releases; take ownership.
+    force_conflicts: true
+    name: "kyverno"
+    chart_ref: "{{ kyverno_chart_name }}"
+    chart_version: "{{ kyverno_chart_version | default(omit) }}"
+    release_namespace: "{{ k8s_app_namespaces.kyverno }}"
+    create_namespace: true
+    wait: true
+    timeout: "10m"
+    values:
+      replicaCount: 1
+      extraArgs:
+        - "--autogenInternally=false"
+      resources:
+        requests:
+          cpu: "250m"
+          memory: "512Mi"
+        limits:
+          cpu: "1"
+          memory: "1Gi"
+  when: kyverno_enabled | default(false) | bool
+  tags: [kyverno, security]
+
+- name: "Kyverno | Create ClusterPolicy — disallow-latest-tag"
+  kubernetes.core.k8s:
+    state: present
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition: "{{ lookup('file', 'files/kyverno-policies/disallow-latest-tag.yaml') | from_yaml }}"
+  when: kyverno_enabled | default(false) | bool
+  tags: [kyverno, security]
+
+- name: "Kyverno | Create ClusterPolicy — require-resource-limits"
+  kubernetes.core.k8s:
+    state: present
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition: "{{ lookup('file', 'files/kyverno-policies/require-resource-limits.yaml') | from_yaml }}"
+  when: kyverno_enabled | default(false) | bool
+  tags: [kyverno, security]
+
+- name: "Kyverno | Create ClusterPolicy — require-labels"
+  kubernetes.core.k8s:
+    state: present
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition: "{{ lookup('file', 'files/kyverno-policies/require-labels.yaml') | from_yaml }}"
+  when: kyverno_enabled | default(false) | bool
+  tags: [kyverno, security]
+
+- name: "Kyverno | Create ClusterPolicy — disallow-privileged-containers"
+  kubernetes.core.k8s:
+    state: present
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition: "{{ lookup('file', 'files/kyverno-policies/disallow-privileged.yaml') | from_yaml }}"
+  when: kyverno_enabled | default(false) | bool
+  tags: [kyverno, security]
+
+# Keeps application pods off the storage nodes (Longhorn PV/PVC capacity only).
+- name: "Kyverno | Create ClusterPolicy — schedule-on-worker-nodes"
+  kubernetes.core.k8s:
+    state: present
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition: "{{ lookup('file', 'files/kyverno-policies/schedule-on-worker-nodes.yaml') | from_yaml }}"
+  when: kyverno_enabled | default(false) | bool
+  tags: [kyverno, security]
+
+# ---------------------------------------------------------------------------
+# 9d. Sealed Secrets
+# ---------------------------------------------------------------------------
+- name: "Sealed Secrets | Deploy via Helm"
+  kubernetes.core.helm:
+    # Helm 4 server-side apply: resources were previously modified
+    # out-of-band by kubectl patch (legacy install.sh), so the field managers
+    # conflict on upgrade. Helm owns these releases; take ownership.
+    force_conflicts: true
+    name: "sealed-secrets"
+    chart_ref: "{{ sealed_secrets_chart_name }}"
+    chart_version: "{{ sealed_secrets_chart_version | default(omit) }}"
+    release_namespace: "{{ k8s_app_namespaces.sealed_secrets }}"
+    create_namespace: true
+    wait: true
+    timeout: "10m"
+    values:
+      ingress:
+        enabled: false
+  when: sealed_secrets_enabled | default(false) | bool
+  tags: [sealed-secrets, security]
+
+# ---------------------------------------------------------------------------
+# 9e. OpenVAS (raw Kubernetes manifests)
+# ---------------------------------------------------------------------------
+- name: "OpenVAS | Create PersistentVolumeClaim"
+  kubernetes.core.k8s:
+    state: present
+    namespace: "{{ k8s_app_namespaces.openvas }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: openvas-data
+        annotations:
+          longhorn.io/number-of-replicas: "{{ openvas_pvc_replicas }}"
+      spec:
+        storageClassName: "{{ storage_class }}"
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: "{{ openvas_pvc_size }}"
+  when: openvas_enabled | default(false) | bool
+  tags: [openvas, security]
+
+- name: "OpenVAS | Create Deployment"
+  kubernetes.core.k8s:
+    state: present
+    namespace: "{{ k8s_app_namespaces.openvas }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: openvas
+        labels:
+          app: openvas
+      spec:
+        replicas: 1
+        selector:
+          matchLabels:
+            app: openvas
+        template:
+          metadata:
+            labels:
+              app: openvas
+          spec:
+            containers:
+              - name: openvas
+                image: "mikesplain/openvas:latest"
+                ports:
+                  - containerPort: 443
+                    name: https
+                  - containerPort: 9392
+                    name: web
+                  - containerPort: 9390
+                    name: gsad
+                resources:
+                  requests:
+                    cpu: "500m"
+                    memory: "1Gi"
+                  limits:
+                    cpu: "4"
+                    memory: "8Gi"
+                env:
+                  - name: OV_PASSWORD
+                    value: "openvaspass"  # FIXME: vault-encrypt
+                volumeMounts:
+                  - name: data
+                    mountPath: /var/lib/openvas
+                  - name: data
+                    mountPath: /usr/share/openvas
+            volumes:
+              - name: data
+                persistentVolumeClaim:
+                  claimName: openvas-data
+  when: openvas_enabled | default(false) | bool
+  tags: [openvas, security]
+
+- name: "OpenVAS | Create Service"
+  kubernetes.core.k8s:
+    state: present
+    namespace: "{{ k8s_app_namespaces.openvas }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: openvas
+        labels:
+          app: openvas
+      spec:
+        ports:
+          - port: 443
+            targetPort: 443
+            name: https
+          - port: 9392
+            targetPort: 9392
+            name: web
+        selector:
+          app: openvas
+  when: openvas_enabled | default(false) | bool
+  tags: [openvas, security]
+
+- name: "OpenVAS | Create Ingress"
+  kubernetes.core.k8s:
+    state: present
+    namespace: "{{ k8s_app_namespaces.openvas }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      apiVersion: networking.k8s.io/v1
+      kind: Ingress
+      metadata:
+        name: openvas
+        annotations:
+          cert-manager.io/cluster-issuer: "letsencrypt-prod"
+      spec:
+        ingressClassName: "traefik"
+        rules:
+          - host: "{{ openvas_host }}"
+            http:
+              paths:
+                - path: /
+                  pathType: Prefix
+                  backend:
+                    service:
+                      name: openvas
+                      port:
+                        number: 9392
+        tls:
+          - hosts:
+              - "{{ openvas_host }}"
+            secretName: "openvas-tls"
+  when: openvas_enabled | default(false) | bool
+  tags: [openvas, security]
+
+# ---------------------------------------------------------------------------
+# 9f. Greenbone CE (Community Edition) — vulnerability scanner
+# Helm-deployed (manual), Ansible manages Certificate + IngressRoute
+# ---------------------------------------------------------------------------
+- name: "Greenbone CE | Create TLS Certificate"
+  kubernetes.core.k8s:
+    state: present
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      apiVersion: cert-manager.io/v1
+      kind: Certificate
+      metadata:
+        name: greenbone-tls
+        namespace: "{{ k8s_app_namespaces.greenbone }}"
+      spec:
+        secretName: greenbone-tls
+        issuerRef:
+          name: letsencrypt-prod
+          kind: ClusterIssuer
+        commonName: "{{ greenbone_host }}"
+        dnsNames:
+          - "{{ greenbone_host }}"
+  when: greenbone_enabled | default(false) | bool
+  tags: [greenbone, security]
+
+- name: "Greenbone CE | Create IngressRoute (HTTPS)"
+  kubernetes.core.k8s:
+    state: present
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      apiVersion: traefik.io/v1alpha1
+      kind: IngressRoute
+      metadata:
+        name: greenbone-ingress
+        namespace: "{{ k8s_app_namespaces.greenbone }}"
+      spec:
+        entryPoints:
+          - websecure
+        routes:
+          - kind: Rule
+            match: Host(`{{ greenbone_host }}`)
+            services:
+              - name: greenbone-openvas-service
+                port: 9392
+        tls:
+          secretName: greenbone-tls
+  when: greenbone_enabled | default(false) | bool
+  tags: [greenbone, security]
+
+- name: "Greenbone CE | Create IngressRoute (HTTP→HTTPS redirect)"
+  kubernetes.core.k8s:
+    state: present
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      apiVersion: traefik.io/v1alpha1
+      kind: IngressRoute
+      metadata:
+        name: greenbone-ingress-http
+        namespace: "{{ k8s_app_namespaces.greenbone }}"
+      spec:
+        entryPoints:
+          - web
+        routes:
+          - kind: Rule
+            match: Host(`{{ greenbone_host }}`)
+            middlewares:
+              - name: redirect-to-https
+                namespace: traefik
+            services:
+              - name: greenbone-openvas-service
+                port: 9392
+  when: greenbone_enabled | default(false) | bool
+  tags: [greenbone, security]

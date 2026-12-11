@@ -1,0 +1,285 @@
+---
+# =============================================================================
+# Step 6: GitOps & CICD
+#
+# Installs ArgoCD, Argo Workflows, GitLab, GitLab Runner, and Jenkins.
+#
+# Dependencies (install order in main.yml):
+#   02-cert-manager.yml — TLS certificates via letsencrypt-prod ClusterIssuer
+#   03-databases.yml    — CNPG PostgreSQL + Redis (GitLab DB)
+#   04-minio.yml        — MinIO S3 (GitLab object storage buckets)
+# =============================================================================
+
+- name: "gitops | Load vars"
+  ansible.builtin.include_vars: gitops.yml
+  tags: [always]
+
+# -------- ArgoCD --------
+- name: "argocd | Ensure namespace exists"
+  kubernetes.core.k8s:
+    kind: Namespace
+    name: "{{ argocd_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+  when: argocd_enabled | default(false) | bool
+
+- name: "argocd | Install via Helm"
+  kubernetes.core.helm:
+    # Helm 4 server-side apply: resources were previously modified
+    # out-of-band by kubectl patch (legacy install.sh), so the field managers
+    # conflict on upgrade. Helm owns these releases; take ownership.
+    force_conflicts: true
+    name: argocd
+    chart_ref: "{{ argocd_chart }}"
+    chart_version: "{{ argocd_chart_version | default(omit) }}"
+    release_namespace: "{{ argocd_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+    wait: false
+    timeout: "{{ argocd_helm_timeout }}"
+    values: "{{ argocd_values }}"
+  when: argocd_enabled | default(false) | bool
+  register: _argocd_install
+
+# -------- Argo Workflows --------
+- name: "argo-workflows | Ensure namespace exists"
+  kubernetes.core.k8s:
+    kind: Namespace
+    name: "{{ argo_workflows_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+  when: argo_workflows_enabled | default(false) | bool
+
+- name: "argo-workflows | Install via Helm"
+  kubernetes.core.helm:
+    # Helm 4 server-side apply: resources were previously modified
+    # out-of-band by kubectl patch (legacy install.sh), so the field managers
+    # conflict on upgrade. Helm owns these releases; take ownership.
+    force_conflicts: true
+    name: argo-workflows
+    chart_ref: "{{ argo_workflows_chart }}"
+    chart_version: "{{ argo_workflows_chart_version | default(omit) }}"
+    release_namespace: "{{ argo_workflows_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+    wait: true
+    timeout: "{{ argo_workflows_helm_timeout }}"
+    values: "{{ argo_workflows_values }}"
+  when: argo_workflows_enabled | default(false) | bool
+  register: _argo_workflows_install
+
+# -------- GitLab --------
+# GitLab requires:
+#   - CNPG PostgreSQL at postgres.databases.svc.cluster.local:5432
+#   - Redis at redis.databases.svc.cluster.local:6379 (no auth)
+#   - MinIO S3 at http://minio.minio.svc.cluster.local:9000
+# All pre-requisites are installed by earlier steps (03, 04).
+
+- name: "gitlab | Ensure namespace exists"
+  kubernetes.core.k8s:
+    kind: Namespace
+    name: "{{ gitlab_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+  when: gitlab_enabled | default(false) | bool
+  tags: [gitops, gitlab]
+
+# global.ingress.tls.secretName points the GitLab ingresses at this secret.
+# Without it the chart generates its own self-signed wildcard
+# (issuer CN=GitLab Helm Chart) and browsers show a certificate warning.
+- name: "gitlab | Certificate for gitlab/kas ingress (cert-manager)"
+  kubernetes.core.k8s:
+    state: present
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      apiVersion: cert-manager.io/v1
+      kind: Certificate
+      metadata:
+        name: gitlab-tls
+        namespace: "{{ gitlab_namespace }}"
+      spec:
+        secretName: gitlab-tls
+        dnsNames:
+          - "gitlab.{{ domain }}"
+          - "kas.{{ domain }}"
+        issuerRef:
+          name: letsencrypt-prod
+          kind: ClusterIssuer
+  when: gitlab_enabled | default(false) | bool
+  tags: [gitops, gitlab]
+
+- name: "gitlab | Create PostgreSQL password secret"
+  kubernetes.core.k8s:
+    state: present
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: gitlab-postgres-password
+        namespace: "{{ gitlab_namespace }}"
+      type: Opaque
+      stringData:
+        password: "{{ gitlab_postgres_password }}"
+  when: gitlab_enabled | default(false) | bool
+  tags: [gitops, gitlab]
+
+- name: "gitlab | Create object storage secret (MinIO S3 connection)"
+  kubernetes.core.k8s:
+    state: present
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: "{{ gitlab_object_storage_secret_name }}"
+        namespace: "{{ gitlab_namespace }}"
+      type: Opaque
+      stringData:
+        connection: |
+          provider: AWS
+          region: us-east-1
+          aws_access_key_id: {{ minio_root_user }}
+          aws_secret_access_key: {{ minio_root_password }}
+          endpoint: http://minio.minio.svc.cluster.local:9000
+          aws_signature_version: 2
+          path_style: true
+  when: gitlab_enabled | default(false) | bool
+  tags: [gitops, gitlab]
+
+# S3 buckets: look up the running MinIO pod to exec into
+- name: "gitlab | Look up MinIO pod name"
+  kubernetes.core.k8s_info:
+    kind: Pod
+    namespace: "{{ minio_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    label_selectors:
+      - "app=minio"
+  register: _minio_pods
+  when: gitlab_enabled | default(false) | bool
+  tags: [gitops, gitlab]
+
+- name: "gitlab | Create S3 buckets in MinIO for GitLab"
+  kubernetes.core.k8s_exec:
+    namespace: "{{ minio_namespace }}"
+    pod: "{{ _minio_pods.resources[0].metadata.name }}"
+    command: |
+      sh -c "
+        mc alias set local http://localhost:9000 {{ minio_root_user }} {{ minio_root_password }} 2>/dev/null;
+        mc mb local/{{ item }} 2>/dev/null
+      "
+  register: _bucket_result
+  failed_when: false
+  changed_when: "'Bucket created successfully' in (_bucket_result.stdout | default(''))"
+  loop: "{{ gitlab_buckets }}"
+  loop_control:
+    label: "{{ item }}"
+  when:
+    - gitlab_enabled | default(false) | bool
+    - _minio_pods.resources | length > 0
+  tags: [gitops, gitlab]
+
+- name: "gitlab | Install via Helm"
+  kubernetes.core.helm:
+    # Helm 4 server-side apply: resources were previously modified
+    # out-of-band by kubectl patch (legacy install.sh), so the field managers
+    # conflict on upgrade. Helm owns these releases; take ownership.
+    force_conflicts: true
+    name: gitlab
+    chart_ref: "{{ gitlab_chart }}"
+    chart_version: "{{ gitlab_chart_version | default(omit) }}"
+    release_namespace: "{{ gitlab_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+    skip_crds: true
+    wait: true
+    timeout: "{{ gitlab_helm_timeout }}"
+    values: "{{ gitlab_values }}"
+  when: gitlab_enabled | default(false) | bool
+  register: _gitlab_install
+  tags: [gitops, gitlab]
+
+# -------- GitLab Runner --------
+- name: "gitlab-runner | Ensure namespace exists"
+  kubernetes.core.k8s:
+    kind: Namespace
+    name: "{{ gitlab_runner_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+  when: gitlab_runner_enabled | default(false) | bool
+
+- name: "gitlab-runner | Read GitLab chart CA certificate"
+  kubernetes.core.k8s_info:
+    api_version: v1
+    kind: Secret
+    name: "{{ gitlab_runner_ca_source_secret }}"
+    namespace: "{{ gitlab_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+  register: _gitlab_ca
+  when: gitlab_runner_enabled | default(false) | bool
+
+- name: "gitlab-runner | Create CA bundle secret"
+  kubernetes.core.k8s:
+    state: present
+    namespace: "{{ gitlab_runner_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: "{{ gitlab_runner_certs_secret }}"
+        namespace: "{{ gitlab_runner_namespace }}"
+      type: Opaque
+      # Runner reads <hostname>.crt from certsSecretName as its CA bundle.
+      # Ansible does not template mapping keys, so the key is built with an
+      # expression instead of "gitlab.{{ domain }}.crt" (which was sent
+      # verbatim and rejected by the API server).
+      data: "{{ {('gitlab.' ~ domain ~ '.crt'): _gitlab_ca.resources[0].data.cfssl_ca} }}"
+  when:
+    - gitlab_runner_enabled | default(false) | bool
+    - (_gitlab_ca.resources | default([])) | length > 0
+
+- name: "gitlab-runner | Install via Helm"
+  kubernetes.core.helm:
+    # Helm 4 server-side apply: resources were previously modified
+    # out-of-band by kubectl patch (legacy install.sh), so the field managers
+    # conflict on upgrade. Helm owns these releases; take ownership.
+    force_conflicts: true
+    name: gitlab-runner
+    chart_ref: "{{ gitlab_runner_chart }}"
+    chart_version: "{{ gitlab_runner_chart_version | default(omit) }}"
+    release_namespace: "{{ gitlab_runner_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+    wait: true
+    timeout: "{{ gitlab_runner_helm_timeout }}"
+    values: "{{ gitlab_runner_values }}"
+  when: gitlab_runner_enabled | default(false) | bool
+  register: _gitlab_runner_install
+
+# -------- Jenkins --------
+- name: "jenkins | Ensure namespace exists"
+  kubernetes.core.k8s:
+    kind: Namespace
+    name: "{{ jenkins_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+  when: jenkins_enabled | default(false) | bool
+
+- name: "jenkins | Install via Helm"
+  kubernetes.core.helm:
+    # Helm 4 server-side apply: resources were previously modified
+    # out-of-band by kubectl patch (legacy install.sh), so the field managers
+    # conflict on upgrade. Helm owns these releases; take ownership.
+    force_conflicts: true
+    name: jenkins
+    chart_ref: "{{ jenkins_chart }}"
+    chart_version: "{{ jenkins_chart_version | default(omit) }}"
+    release_namespace: "{{ jenkins_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+    wait: true
+    timeout: "{{ jenkins_helm_timeout }}"
+    values: "{{ jenkins_values }}"
+  when: jenkins_enabled | default(false) | bool
+  register: _jenkins_install

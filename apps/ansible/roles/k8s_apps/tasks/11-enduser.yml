@@ -1,0 +1,811 @@
+---
+# =============================================================================
+# Step 10: End-user applications
+#
+# Installs the following application groups:
+#   1. Nextcloud — file sync & share, with PostgreSQL + Redis backend
+#   2. DocuWiki — lightweight wiki
+#   3. Matrix — federated chat (Synapse) + Element web client
+#   4. Jitsi — video conferencing
+#   5. Semaphore — Ansible UI runner
+#   6. n8n — workflow automation
+#   7. Karma — alert dashboard for Alertmanager
+#   8. OpenSearch — log & search engine
+#   9. Kubernetes Dashboard — cluster UI
+#  10. Home Assistant — home automation
+# =============================================================================
+
+- name: "enduser | Load databases vars (cnpg_admin_password, etc.)"
+  ansible.builtin.include_vars: databases.yml
+  tags: [always]
+
+- name: "enduser | n8n — generate secret material (stored in {{ role_path }}/.credentials/)"
+  ansible.builtin.set_fact:
+    n8n_encryption_key: "{{ lookup('ansible.builtin.password', role_path ~ '/.credentials/n8n_encryption_key length=32') }}"
+    n8n_admin_password: "{{ lookup('ansible.builtin.password', role_path ~ '/.credentials/n8n_admin_password length=28') }}"
+  # Must run on every invocation: the "always"-tagged template task below
+  # renders n8n_encryption_key unconditionally, so the key must always exist.
+  # Same file-based lookup for the owner password: generated once, reused after.
+  tags: [always]
+
+- name: "enduser | Template dynamic vars with {{ domain }} substitution"
+  ansible.builtin.template:
+    src: enduser.yml.j2
+    dest: "{{ role_path }}/vars/enduser.yml"
+    mode: "0644"
+  tags: [always]
+
+- name: "enduser | Load vars"
+  ansible.builtin.include_vars: enduser.yml
+  tags: [always]
+
+# =============================================================================
+# Nextcloud — file sync & share
+# Uses PostgreSQL (databases namespace) + Redis for caching
+# =============================================================================
+- name: "enduser | Ensure {{ nextcloud_namespace }} namespace exists"
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_path }}"
+    name: "{{ nextcloud_namespace }}"
+    api_version: v1
+    kind: Namespace
+    state: present
+  when: nextcloud_enabled | default(false) | bool
+  tags: [enduser, nextcloud]
+
+- name: "enduser | Nextcloud — deploy via Helm"
+  kubernetes.core.helm:
+    # Helm 4 server-side apply: resources were previously modified
+    # out-of-band by kubectl patch (legacy install.sh), so the field managers
+    # conflict on upgrade. Helm owns these releases; take ownership.
+    force_conflicts: true
+    name: "{{ nextcloud_release_name }}"
+    chart_ref: "{{ nextcloud_chart }}"
+    release_namespace: "{{ nextcloud_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+    wait: true
+    timeout: "{{ nextcloud_helm_timeout }}"
+    values: "{{ nextcloud_helm_values }}"
+  register: _nextcloud_install
+  until: _nextcloud_install is success
+  retries: 3
+  delay: 10
+  when: nextcloud_enabled | default(false) | bool
+  tags: [enduser, nextcloud]
+
+# =============================================================================
+# DocuWiki — lightweight wiki
+# =============================================================================
+- name: "enduser | Ensure {{ docuwiki_namespace }} namespace exists"
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_path }}"
+    name: "{{ docuwiki_namespace }}"
+    api_version: v1
+    kind: Namespace
+    state: present
+  when: docuwiki_enabled | default(false) | bool
+  tags: [enduser, docuwiki]
+
+- name: "enduser | DocuWiki — deploy via Helm"
+  kubernetes.core.helm:
+    # Helm 4 server-side apply: resources were previously modified
+    # out-of-band by kubectl patch (legacy install.sh), so the field managers
+    # conflict on upgrade. Helm owns these releases; take ownership.
+    force_conflicts: true
+    name: "{{ docuwiki_release_name }}"
+    chart_ref: "{{ docuwiki_chart }}"
+    release_namespace: "{{ docuwiki_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+    wait: true
+    timeout: "{{ docuwiki_helm_timeout }}"
+    values: "{{ docuwiki_helm_values }}"
+  register: _docuwiki_install
+  until: _docuwiki_install is success
+  retries: 3
+  delay: 10
+  when: docuwiki_enabled | default(false) | bool
+  tags: [enduser, docuwiki]
+
+# Чарт area-42/dokuwiki не умеет strategy в values, а PVC у него RWO:
+# при RollingUpdate новый под не может приаттачить том, пока старый держит его
+# ("Multi-Attach error"), и helm --wait падает по таймауту. Recreate чинит это.
+# Патчим после helm: чарт это поле не рендерит, поэтому helm его не откатит.
+- name: "enduser | DocuWiki — Recreate strategy (RWO PVC + RollingUpdate = Multi-Attach)"
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: patched
+    api_version: apps/v1
+    kind: Deployment
+    name: "{{ docuwiki_release_name }}-dokuwiki"
+    namespace: "{{ docuwiki_namespace }}"
+    definition:
+      spec:
+        strategy:
+          type: Recreate
+          rollingUpdate: null
+  when: docuwiki_enabled | default(false) | bool
+  tags: [enduser, docuwiki]
+
+# =============================================================================
+# Matrix (Synapse) — federated chat server
+# =============================================================================
+- name: "enduser | Ensure {{ matrix_namespace }} namespace exists"
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_path }}"
+    name: "{{ matrix_namespace }}"
+    api_version: v1
+    kind: Namespace
+    state: present
+  when: >
+    matrix_enabled | default(false) | bool
+    or element_enabled | default(false) | bool
+  tags: [enduser, matrix]
+
+- name: "enduser | Matrix Synapse — deploy via Helm"
+  kubernetes.core.helm:
+    # Helm 4 server-side apply: resources were previously modified
+    # out-of-band by kubectl patch (legacy install.sh), so the field managers
+    # conflict on upgrade. Helm owns these releases; take ownership.
+    force_conflicts: true
+    name: "{{ matrix_synapse_release_name }}"
+    chart_ref: "{{ matrix_synapse_chart }}"
+    release_namespace: "{{ matrix_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+    wait: true
+    timeout: "{{ matrix_synapse_helm_timeout }}"
+    values: "{{ matrix_synapse_helm_values }}"
+  register: _matrix_install
+  until: _matrix_install is success
+  retries: 3
+  delay: 10
+  when: matrix_enabled | default(false) | bool
+  tags: [enduser, matrix]
+
+- name: "enduser | Matrix Element — deploy via Helm"
+  kubernetes.core.helm:
+    # Helm 4 server-side apply: resources were previously modified
+    # out-of-band by kubectl patch (legacy install.sh), so the field managers
+    # conflict on upgrade. Helm owns these releases; take ownership.
+    force_conflicts: true
+    name: "{{ matrix_element_release_name }}"
+    chart_ref: "{{ matrix_element_chart }}"
+    release_namespace: "{{ matrix_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+    wait: true
+    timeout: "{{ matrix_element_helm_timeout }}"
+    values: "{{ matrix_element_helm_values }}"
+  register: _element_install
+  until: _element_install is success
+  retries: 3
+  delay: 10
+  when: element_enabled | default(false) | bool
+  tags: [enduser, matrix]
+
+# =============================================================================
+# Jitsi — video conferencing
+# =============================================================================
+- name: "enduser | Ensure {{ jitsi_namespace }} namespace exists"
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_path }}"
+    name: "{{ jitsi_namespace }}"
+    api_version: v1
+    kind: Namespace
+    state: present
+  when: jitsi_enabled | default(false) | bool
+  tags: [enduser, jitsi]
+
+- name: "enduser | Jitsi — deploy via Helm"
+  kubernetes.core.helm:
+    # Helm 4 server-side apply: resources were previously modified
+    # out-of-band by kubectl patch (legacy install.sh), so the field managers
+    # conflict on upgrade. Helm owns these releases; take ownership.
+    force_conflicts: true
+    name: "{{ jitsi_release_name }}"
+    chart_ref: "{{ jitsi_chart }}"
+    release_namespace: "{{ jitsi_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+    wait: true
+    timeout: "{{ jitsi_helm_timeout }}"
+    values: "{{ jitsi_helm_values }}"
+  register: _jitsi_install
+  until: _jitsi_install is success
+  retries: 3
+  delay: 10
+  when: jitsi_enabled | default(false) | bool
+  tags: [enduser, jitsi]
+
+# =============================================================================
+# Semaphore — Ansible UI / run manager
+# =============================================================================
+- name: "enduser | Ensure {{ semaphore_namespace }} namespace exists"
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_path }}"
+    name: "{{ semaphore_namespace }}"
+    api_version: v1
+    kind: Namespace
+    state: present
+  when: semaphore_enabled | default(false) | bool
+  tags: [enduser, semaphore]
+
+- name: "enduser | Semaphore — deploy via Helm"
+  kubernetes.core.helm:
+    # Helm 4 server-side apply: resources were previously modified
+    # out-of-band by kubectl patch (legacy install.sh), so the field managers
+    # conflict on upgrade. Helm owns these releases; take ownership.
+    force_conflicts: true
+    name: "{{ semaphore_release_name }}"
+    chart_ref: "{{ semaphore_chart }}"
+    release_namespace: "{{ semaphore_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+    wait: true
+    timeout: "{{ semaphore_helm_timeout }}"
+    values: "{{ semaphore_helm_values }}"
+  register: _semaphore_install
+  until: _semaphore_install is success
+  retries: 3
+  delay: 10
+  when: semaphore_enabled | default(false) | bool
+  tags: [enduser, semaphore]
+
+# =============================================================================
+# n8n — workflow automation
+# =============================================================================
+- name: "enduser | Ensure {{ n8n_namespace }} namespace exists"
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_path }}"
+    name: "{{ n8n_namespace }}"
+    api_version: v1
+    kind: Namespace
+    state: present
+  when: n8n_enabled | default(false) | bool
+  tags: [enduser, n8n]
+
+- name: "enduser | n8n — create db-password Secret (required by chart)"
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_path }}"
+    namespace: "{{ n8n_namespace }}"
+    api_version: v1
+    kind: Secret
+    name: n8n-db-password
+    state: present
+    definition:
+      type: Opaque
+      stringData:
+        password: "{{ cnpg_admin_password }}"
+  when: n8n_enabled | default(false) | bool
+  tags: [enduser, n8n]
+
+- name: "enduser | n8n — deploy via Helm"
+  kubernetes.core.helm:
+    # Helm 4 server-side apply: resources were previously modified
+    # out-of-band by kubectl patch (legacy install.sh), so the field managers
+    # conflict on upgrade. Helm owns these releases; take ownership.
+    force_conflicts: true
+    name: "{{ n8n_release_name }}"
+    chart_ref: "{{ n8n_chart }}"
+    chart_version: "{{ n8n_chart_version }}"
+    release_namespace: "{{ n8n_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+    wait: true
+    timeout: "{{ n8n_helm_timeout }}"
+    values: "{{ n8n_helm_values }}"
+  register: _n8n_install
+  until: _n8n_install is success
+  retries: 3
+  delay: 10
+  when: n8n_enabled | default(false) | bool
+  tags: [enduser, n8n]
+
+# The owner account is NOT part of the Helm release. Without it the instance
+# serves the "set up owner" screen forever, and n8n 2.x never creates the
+# initial user on its own. Create it once through the same REST call the UI
+# uses; on a configured instance `showSetupOnFirstLoad` is false and the
+# script below exits with "already-configured" (changed=0).
+- name: "enduser | n8n — wait for the application pod"
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ kubeconfig_path }}"
+    api_version: v1
+    kind: Pod
+    namespace: "{{ n8n_namespace }}"
+    label_selectors:
+      - "app.kubernetes.io/name=n8n"
+      - "app.kubernetes.io/component=main"
+  register: _n8n_pods
+  until: >-
+    _n8n_pods.resources | selectattr('status.phase', 'equalto', 'Running') | list | length > 0
+  retries: 30
+  delay: 10
+  when: n8n_enabled | default(false) | bool
+  tags: [enduser, n8n]
+
+- name: "enduser | n8n — create owner account when the instance is unconfigured"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      set -euo pipefail
+      kubectl --kubeconfig {{ kubeconfig_path }} -n {{ n8n_namespace }} exec -i \
+        {{ _n8n_pods.resources[0].metadata.name }} -- \
+        env N8N_SETUP_EMAIL="{{ n8n_admin_email }}" \
+            N8N_SETUP_FIRST_NAME="{{ n8n_admin_first_name }}" \
+            N8N_SETUP_LAST_NAME="{{ n8n_admin_last_name }}" \
+            N8N_SETUP_PASSWORD="{{ n8n_admin_password }}" \
+            N8N_PORT="{{ n8n_helm_values.secretRefs.env.N8N_PORT }}" \
+        node - <<'N8N_JS'
+      // Talks to the n8n API from inside the pod: the image ships node but no
+      // curl, and this avoids exposing the port outside the cluster.
+      const base = 'http://127.0.0.1:' + (process.env.N8N_PORT || '5678');
+      (async () => {
+        const settings = await (await fetch(base + '/rest/settings')).json();
+        if (!settings?.data?.userManagement?.showSetupOnFirstLoad) {
+          console.log('already-configured');
+          return;
+        }
+        const res = await fetch(base + '/rest/owner/setup', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            email: process.env.N8N_SETUP_EMAIL,
+            firstName: process.env.N8N_SETUP_FIRST_NAME,
+            lastName: process.env.N8N_SETUP_LAST_NAME,
+            password: process.env.N8N_SETUP_PASSWORD,
+          }),
+        });
+        if (res.status !== 200) {
+          console.log('failed ' + res.status + ' ' + (await res.text()).slice(0, 300));
+          process.exitCode = 1;
+          return;
+        }
+        console.log('created');
+      })().catch((e) => {
+        console.log('error ' + e.message);
+        process.exitCode = 1;
+      });
+      N8N_JS
+  register: _n8n_owner
+  changed_when: "'created' in _n8n_owner.stdout"
+  # The password travels through the command line; keep it out of the log.
+  no_log: true
+  when: n8n_enabled | default(false) | bool
+  tags: [enduser, n8n]
+
+# =============================================================================
+# Karma — Alertmanager dashboard
+# =============================================================================
+- name: "enduser | Ensure {{ karma_namespace }} namespace exists"
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_path }}"
+    name: "{{ karma_namespace }}"
+    api_version: v1
+    kind: Namespace
+    state: present
+  when: karma_enabled | default(false) | bool
+  tags: [enduser, karma]
+
+- name: "enduser | Karma — deploy via Helm"
+  kubernetes.core.helm:
+    # Helm 4 server-side apply: resources were previously modified
+    # out-of-band by kubectl patch (legacy install.sh), so the field managers
+    # conflict on upgrade. Helm owns these releases; take ownership.
+    force_conflicts: true
+    name: "{{ karma_release_name }}"
+    chart_ref: "{{ karma_chart }}"
+    release_namespace: "{{ karma_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+    wait: true
+    timeout: "{{ karma_helm_timeout }}"
+    values: "{{ karma_helm_values }}"
+  register: _karma_install
+  until: _karma_install is success
+  retries: 3
+  delay: 10
+  when: karma_enabled | default(false) | bool
+  tags: [enduser, karma]
+
+# =============================================================================
+# OpenSearch — log & search engine
+# =============================================================================
+- name: "enduser | Ensure {{ opensearch_namespace }} namespace exists"
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_path }}"
+    name: "{{ opensearch_namespace }}"
+    api_version: v1
+    kind: Namespace
+    state: present
+  when: opensearch_enabled | default(false) | bool
+  tags: [enduser, opensearch]
+
+- name: "enduser | OpenSearch — ServersTransport for self-signed HTTPS backend"
+  # The chart serves the REST API over HTTPS (demo certs from the security
+  # plugin, values `protocol: https`), while Traefik defaults to http and
+  # answers 502. Point the ingress at this transport so TLS is spoken and the
+  # self-signed certificate is accepted.
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+    definition:
+      apiVersion: traefik.io/v1alpha1
+      kind: ServersTransport
+      metadata:
+        name: opensearch-skipverify
+        namespace: "{{ opensearch_namespace }}"
+      spec:
+        insecureSkipVerify: true
+  when: opensearch_enabled | default(false) | bool
+  tags: [enduser, opensearch]
+
+- name: "enduser | OpenSearch — deploy via Helm"
+  kubernetes.core.helm:
+    # Helm 4 server-side apply: resources were previously modified
+    # out-of-band by kubectl patch (legacy install.sh), so the field managers
+    # conflict on upgrade. Helm owns these releases; take ownership.
+    force_conflicts: true
+    name: "{{ opensearch_release_name }}"
+    chart_ref: "{{ opensearch_chart }}"
+    chart_version: "{{ opensearch_chart_version }}"
+    release_namespace: "{{ opensearch_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+    wait: true
+    timeout: "{{ opensearch_helm_timeout }}"
+    values: "{{ opensearch_helm_values }}"
+  register: _opensearch_install
+  until: _opensearch_install is success
+  retries: 3
+  delay: 10
+  when: opensearch_enabled | default(false) | bool
+  tags: [enduser, opensearch]
+
+- name: "enduser | OpenSearch — certificate for the Traefik IngressRoute"
+  # cert-manager only watches Ingress/Gateway API, so the certificate for the
+  # IngressRoute is requested explicitly.
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+    definition:
+      apiVersion: cert-manager.io/v1
+      kind: Certificate
+      metadata:
+        name: opensearch-ingress
+        namespace: "{{ opensearch_namespace }}"
+      spec:
+        secretName: opensearch-ingress-tls
+        dnsNames:
+          - "opensearch.{{ domain }}"
+        issuerRef:
+          name: letsencrypt-prod
+          kind: ClusterIssuer
+  when: opensearch_enabled | default(false) | bool
+  tags: [enduser, opensearch]
+
+- name: "enduser | OpenSearch — expose via Traefik IngressRoute"
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+    definition:
+      apiVersion: traefik.io/v1alpha1
+      kind: IngressRoute
+      metadata:
+        name: opensearch
+        namespace: "{{ opensearch_namespace }}"
+      spec:
+        entryPoints:
+          - websecure
+        routes:
+          - match: "Host(`opensearch.{{ domain }}`)"
+            kind: Rule
+            services:
+              - name: opensearch-cluster-master
+                port: 9200
+                scheme: https
+                serversTransport: opensearch-skipverify
+        tls:
+          secretName: opensearch-ingress-tls
+  when: opensearch_enabled | default(false) | bool
+  tags: [enduser, opensearch]
+
+# =============================================================================
+# OpenSearch Dashboards — web UI for the OpenSearch cluster
+# =============================================================================
+- name: "enduser | OpenSearch Dashboards — account secret from vault"
+  # The chart mounts this secret as OPENSEARCH_USERNAME/OPENSEARCH_PASSWORD and
+  # requires a `cookie` key (32-char signing key for the security plugin).
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+    definition:
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: "{{ opensearch_dashboards_account_secret }}"
+        namespace: "{{ opensearch_dashboards_namespace }}"
+      type: Opaque
+      stringData:
+        username: "admin"
+        password: "{{ opensearch_admin_password }}"
+        cookie: "{{ opensearch_dashboards_cookie }}"
+  no_log: true
+  when: opensearch_enabled | default(false) | bool
+  tags: [enduser, opensearch]
+
+- name: "enduser | OpenSearch Dashboards — deploy via Helm"
+  kubernetes.core.helm:
+    force_conflicts: true
+    name: "{{ opensearch_dashboards_release_name }}"
+    chart_ref: "{{ opensearch_dashboards_chart }}"
+    chart_version: "{{ opensearch_dashboards_chart_version }}"
+    release_namespace: "{{ opensearch_dashboards_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+    wait: true
+    timeout: "{{ opensearch_dashboards_helm_timeout }}"
+    values: "{{ opensearch_dashboards_helm_values }}"
+  register: _opensearch_dashboards_install
+  until: _opensearch_dashboards_install is success
+  retries: 3
+  delay: 10
+  when: opensearch_enabled | default(false) | bool
+  tags: [enduser, opensearch]
+
+- name: "enduser | OpenSearch Dashboards — certificate for the Traefik IngressRoute"
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+    definition:
+      apiVersion: cert-manager.io/v1
+      kind: Certificate
+      metadata:
+        name: opensearch-dashboards-ingress
+        namespace: "{{ opensearch_dashboards_namespace }}"
+      spec:
+        secretName: opensearch-dashboards-tls
+        dnsNames:
+          - "opensearch-dashboards.{{ domain }}"
+        issuerRef:
+          name: letsencrypt-prod
+          kind: ClusterIssuer
+  when: opensearch_enabled | default(false) | bool
+  tags: [enduser, opensearch]
+
+- name: "enduser | OpenSearch Dashboards — expose via Traefik IngressRoute"
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+    definition:
+      apiVersion: traefik.io/v1alpha1
+      kind: IngressRoute
+      metadata:
+        name: opensearch-dashboards
+        namespace: "{{ opensearch_dashboards_namespace }}"
+      spec:
+        entryPoints:
+          - websecure
+        routes:
+          - match: "Host(`opensearch-dashboards.{{ domain }}`)"
+            kind: Rule
+            services:
+              - name: "{{ opensearch_dashboards_release_name }}"
+                port: 5601
+        tls:
+          secretName: opensearch-dashboards-tls
+  when: opensearch_enabled | default(false) | bool
+  tags: [enduser, opensearch]
+
+# =============================================================================
+# Kubernetes Dashboard — cluster UI
+# =============================================================================
+- name: "enduser | Ensure {{ dashboard_namespace }} namespace exists"
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_path }}"
+    name: "{{ dashboard_namespace }}"
+    api_version: v1
+    kind: Namespace
+    state: present
+  when: dashboard_enabled | default(false) | bool
+  tags: [enduser, dashboard]
+
+- name: "enduser | Kubernetes Dashboard — deploy via Helm"
+  kubernetes.core.helm:
+    # Helm 4 server-side apply: resources were previously modified
+    # out-of-band by kubectl patch (legacy install.sh), so the field managers
+    # conflict on upgrade. Helm owns these releases; take ownership.
+    force_conflicts: true
+    name: "{{ dashboard_release_name }}"
+    chart_ref: "{{ dashboard_chart }}"
+    release_namespace: "{{ dashboard_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+    wait: true
+    timeout: "{{ dashboard_helm_timeout }}"
+    values: "{{ dashboard_helm_values }}"
+  register: _dashboard_install
+  until: _dashboard_install is success
+  retries: 3
+  delay: 10
+  when: dashboard_enabled | default(false) | bool
+  tags: [enduser, dashboard]
+
+# =============================================================================
+# Headlamp — Kubernetes web UI (portal card headlamp.<domain>)
+# =============================================================================
+- name: "enduser | Ensure {{ headlamp_namespace }} namespace exists"
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_path }}"
+    name: "{{ headlamp_namespace }}"
+    api_version: v1
+    kind: Namespace
+    state: present
+  when: headlamp_enabled | default(false) | bool
+  tags: [enduser, headlamp]
+
+- name: "enduser | Headlamp — deploy via Helm"
+  kubernetes.core.helm:
+    force_conflicts: true
+    name: "{{ headlamp_release_name }}"
+    chart_ref: "{{ headlamp_chart }}"
+    release_namespace: "{{ headlamp_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+    wait: true
+    timeout: "{{ headlamp_helm_timeout }}"
+    values: "{{ headlamp_helm_values }}"
+  register: _headlamp_install
+  until: _headlamp_install is success
+  retries: 3
+  delay: 10
+  when: headlamp_enabled | default(false) | bool
+  tags: [enduser, headlamp]
+
+# =============================================================================
+# Home Assistant — home automation
+# =============================================================================
+- name: "enduser | Ensure {{ home_assistant_namespace }} namespace exists"
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_path }}"
+    name: "{{ home_assistant_namespace }}"
+    api_version: v1
+    kind: Namespace
+    state: present
+  when: home_assistant_enabled | default(false) | bool
+  tags: [enduser, home_assistant]
+
+- name: "enduser | Home Assistant — deploy via Helm"
+  kubernetes.core.helm:
+    # Helm 4 server-side apply: resources were previously modified
+    # out-of-band by kubectl patch (legacy install.sh), so the field managers
+    # conflict on upgrade. Helm owns these releases; take ownership.
+    force_conflicts: true
+    name: "{{ home_assistant_release_name }}"
+    chart_ref: "{{ home_assistant_chart }}"
+    release_namespace: "{{ home_assistant_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+    wait: true
+    timeout: "{{ home_assistant_helm_timeout }}"
+    values:
+      controller:
+        type: "{{ home_assistant_controller_type }}"
+      image:
+        repository: "{{ home_assistant_image.repository }}"
+        tag: "{{ home_assistant_image.tag }}"
+        pullPolicy: "{{ home_assistant_image.pullPolicy }}"
+      persistence:
+        enabled: "{{ home_assistant_persistence.enabled }}"
+        storageClass: "{{ home_assistant_persistence.storageClass }}"
+        size: "{{ home_assistant_persistence.size }}"
+        accessMode: "{{ home_assistant_persistence.accessMode }}"
+      env: "{{ home_assistant_env }}"
+      resources: "{{ home_assistant_resources }}"
+      podSecurityContext: "{{ home_assistant_pod_security_context }}"
+      ingress:
+        enabled: "{{ home_assistant_ingress.enabled }}"
+        ingressClassName: "{{ home_assistant_ingress.ingressClassName }}"
+        annotations: "{{ home_assistant_ingress.annotations }}"
+        hosts: "{{ home_assistant_ingress.hosts }}"
+        tls: "{{ home_assistant_ingress.tls }}"
+      # http: use_x_forwarded_for + trusted_proxies, otherwise HA answers
+      # 400 "your HTTP integration is not set-up for reverse proxies".
+      configuration: "{{ home_assistant_configuration }}"
+  register: _ha_install
+  when: home_assistant_enabled | default(false) | bool
+  tags: [enduser, home_assistant]
+
+# HA 2026.x moved the HTTP integration config out of configuration.yaml into
+# .storage/http (version 3). The YAML migration runs once and sets
+# yaml_migration_done: true, after which the `http:` block in configuration.yaml
+# is IGNORED (it only raises a repair issue). Without use_x_forwarded_for +
+# trusted_proxies in the store, every request that carries X-Forwarded-For from
+# Traefik gets 400 "your HTTP integration is not set-up for reverse proxies".
+# The store is rewritten with the StatefulSet stopped (patched from a helper pod
+# sharing the PVC), because a running instance may persist its in-memory config
+# over the file.
+- name: "enduser | Home Assistant — ensure reverse-proxy config in .storage/http"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      set -euo pipefail
+      kc="--kubeconfig {{ kubeconfig_path }}"
+      ns="{{ home_assistant_namespace }}"
+      sts="{{ home_assistant_release_name }}"
+      pvc="{{ home_assistant_release_name }}-{{ home_assistant_release_name }}-0"
+      image="{{ home_assistant_image.repository }}:{{ home_assistant_image.tag }}"
+      helper="ha-store-patch"
+
+      pod=$(kubectl $kc -n "$ns" get pod -l "app.kubernetes.io/name=$sts" \
+        -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
+      if [ -n "$pod" ] && kubectl $kc -n "$ns" exec "$pod" -- python3 -c '
+      import json,sys
+      s=json.load(open("/config/.storage/http"))["data"]["stable"]
+      sys.exit(0 if s.get("use_x_forwarded_for") and s.get("trusted_proxies") else 1)' ; then
+        echo 'already-configured'
+        exit 0
+      fi
+
+      kubectl $kc -n "$ns" scale "sts/$sts" --replicas=0
+      kubectl $kc -n "$ns" wait --for=delete "pod/$sts-0" --timeout=180s
+      cat <<EOF | kubectl $kc apply -f -
+      apiVersion: v1
+      kind: Pod
+      metadata:
+        name: $helper
+        namespace: $ns
+      spec:
+        restartPolicy: Never
+        containers:
+          - name: patch
+            image: $image
+            command: ["sleep", "1800"]
+            volumeMounts:
+              - name: config
+                mountPath: /config
+        volumes:
+          - name: config
+            persistentVolumeClaim:
+              claimName: $pvc
+      EOF
+      kubectl $kc -n "$ns" wait --for=condition=Ready "pod/$helper" --timeout=300s
+      kubectl $kc -n "$ns" exec -i "$helper" -- python3 - <<'PY'
+      import json, os
+      p = "/config/.storage/http"
+      d = json.load(open(p))
+      s = d["data"]["stable"]
+      s["use_x_forwarded_for"] = True
+      s["trusted_proxies"] = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8"]
+      tmp = p + ".tmp"
+      with open(tmp, "w") as f:
+          json.dump(d, f, indent=2)
+          f.write("\n")
+      os.replace(tmp, p)
+      print("patched", s["trusted_proxies"])
+      PY
+      kubectl $kc -n "$ns" delete pod "$helper" --wait=true
+      kubectl $kc -n "$ns" scale "sts/$sts" --replicas=1
+      kubectl $kc -n "$ns" rollout status "sts/$sts" --timeout=600s
+      echo 'patched'
+  register: _ha_http
+  changed_when: "'patched' in _ha_http.stdout"
+  when: home_assistant_enabled | default(false) | bool
+  tags: [enduser, home_assistant]
+
+# =============================================================================
+# Portal — static landing page with links to every service
+# =============================================================================
+# Ранее k8s-manifests/portal.yaml лежал мёртвым грузом: A-запись
+# portal.<domain> в Cloudflare была, а ingress — нет (404 + дефолтный
+# сертификат GitLab). Namespace/ConfigMap/Deployment/Service/Ingress
+# создаются одним multi-doc манифестом; TLS — cert-manager через DNS-01.
+- name: "enduser | Portal — landing page with links to all services"
+  kubernetes.core.k8s:
+    state: present
+    src: "{{ playbook_dir }}/../../k8s-manifests/portal.yaml"
+    kubeconfig: "{{ kubeconfig_path }}"
+    apply: true
+  when: portal_enabled | default(true) | bool
+  tags: [enduser, portal]

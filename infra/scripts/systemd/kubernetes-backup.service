@@ -1,0 +1,15 @@
+[Unit]
+Description=Kubernetes master PKI backup — pull /etc/kubernetes from all masters
+Documentation=https://github.com/your-org/homelab-k8s
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/homelab-k8s/infra/scripts/backup-kubernetes.sh
+User=ubuntu
+# Keep backups for 30 days, then clean old ones
+ExecStartPost=/bin/bash -c 'find %h/homelab-k8s/infra/backups/kubernetes -maxdepth 1 -type d -name "2*" -mtime +30 -exec rm -rf {} + 2>/dev/null || true'
+# Standard output to journal
+StandardOutput=journal
+StandardError=journal

@@ -1,0 +1,42 @@
+---
+# gitops.yml.example — schema of the vault-encrypted gitops.yml
+#
+# The REAL gitops.yml is ansible-vault encrypted (AES256) and kept ONLY in the
+# local-only (gitignored) copy of this repo. It is
+# NOT published here. To deploy, create gitops.yml from this schema, encrypt it,
+# and pass --vault-password-file at runtime.
+#
+# Values below are illustrative placeholders — never commit real credentials.
+#
+argo_workflows_chart: ""
+argo_workflows_chart_version: ""
+argo_workflows_helm_timeout: ""
+argo_workflows_namespace: ""
+argo_workflows_values: ""
+argocd_chart: ""
+argocd_chart_version: ""
+argocd_helm_timeout: ""
+argocd_namespace: ""
+argocd_values: ""
+gitlab_buckets: ""
+gitlab_chart: ""
+gitlab_chart_version: ""
+gitlab_helm_timeout: ""
+gitlab_namespace: ""
+gitlab_object_storage_secret_name: ""
+gitlab_postgres_password: "CHANGE_ME"
+gitlab_runner_ca_source_secret: ""
+gitlab_runner_certs_secret: ""
+gitlab_runner_chart: ""
+gitlab_runner_chart_version: ""
+gitlab_runner_helm_timeout: ""
+gitlab_runner_namespace: ""
+gitlab_runner_token: "CHANGE_ME"
+gitlab_runner_values: ""
+gitlab_values: ""
+jenkins_admin_password: "CHANGE_ME"
+jenkins_chart: ""
+jenkins_chart_version: ""
+jenkins_helm_timeout: ""
+jenkins_namespace: ""
+jenkins_values: ""

@@ -1,0 +1,13 @@
+---
+# =============================================================================
+# Add all required Helm repositories
+# =============================================================================
+- name: Add Helm repositories
+  kubernetes.core.helm_repository:
+    name: "{{ item.name }}"
+    repo_url: "{{ item.url }}"
+    state: present
+  loop: "{{ helm_repos }}"
+  loop_control:
+    label: "{{ item.name }} → {{ item.url }}"
+  ignore_errors: true

@@ -1,0 +1,29 @@
+# AI DevOps Agent — ingress and DNS
+# Deploy: kubectl apply -f k8s-manifests/ai-devops.yaml
+
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: ai-devops
+  namespace: ai-devops
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    traefik.ingress.kubernetes.io/router.entrypoints: websecure
+    traefik.ingress.kubernetes.io/router.middlewares: traefik-basic-auth@kubernetescrd
+spec:
+  ingressClassName: traefik
+  rules:
+  - host: ai.example.com
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: ai-devops-api
+            port:
+              number: 80
+  tls:
+  - hosts:
+    - ai.example.com
+    secretName: ai-devops-tls

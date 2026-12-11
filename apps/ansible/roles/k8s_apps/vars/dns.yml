@@ -1,0 +1,46 @@
+---
+# =============================================================================
+# In-cluster DNS overrides
+#
+# There is no hairpin NAT on the lab router, so *.example.com resolves to
+# the public WAN IP and is unreachable from pods. CoreDNS rewrites every
+# ingress hostname to the MetalLB address of the Traefik service.
+# =============================================================================
+
+# Enable the CoreDNS hosts override block.
+coredns_internal_hosts_enabled: true
+
+# MetalLB address of the Traefik LoadBalancer service.
+ingress_lb_ip: "10.0.0.160"
+
+# Every hostname served by an ingress in this cluster.
+coredns_internal_hosts:
+  - "akhq.{{ domain }}"
+  - "alertmanager.{{ domain }}"
+  - "argocd.{{ domain }}"
+  - "argo-workflows.{{ domain }}"
+  - "console.minio.{{ domain }}"
+  - "console.{{ domain }}"
+  - "docuwiki.{{ domain }}"
+  - "element.{{ domain }}"
+  - "gitlab.{{ domain }}"
+  - "grafana.{{ domain }}"
+  - "harbor.{{ domain }}"
+  - "jenkins.{{ domain }}"
+  - "jitsi.{{ domain }}"
+  - "karma.{{ domain }}"
+  - "kas.{{ domain }}"
+  - "keycloak.{{ domain }}"
+  - "loki.{{ domain }}"
+  - "matrix.{{ domain }}"
+  - "minio.{{ domain }}"
+  - "n8n.{{ domain }}"
+  - "nextcloud.{{ domain }}"
+  - "nexus.{{ domain }}"
+  - "osiris.{{ domain }}"
+  - "prometheus.{{ domain }}"
+  - "rabbitmq.{{ domain }}"
+  - "registry.{{ domain }}"
+  - "semaphore.{{ domain }}"
+  - "uptime-kuma.{{ domain }}"
+  - "vault.local"

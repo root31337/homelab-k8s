@@ -1,0 +1,94 @@
+# Traefik Helm values for k8s-homelab
+# =============================================================================
+# Used by both:
+#   1. scripts/setup-cluster.sh (bootstrap)
+#   2. ansible (post-deploy reconciliation)
+# =============================================================================
+
+image:
+  registry: docker.io
+  repository: traefik
+  tag: v3.1.2   # chart 31.0.0 appVersion; keep in sync with var.traefik_version
+
+logs:
+  general:
+    level: INFO
+  # Access-логи обязательны: без них нет истории обращений к ingress.
+  # Пишем в stdout (json) — их собирает promtail в Loki.
+  access:
+    enabled: true
+    format: json
+    fields:
+      general:
+        defaultmode: keep
+      headers:
+        defaultmode: drop
+        names:
+          User-Agent: keep
+          X-Forwarded-For: keep
+          X-Real-Ip: keep
+
+# -- Port configuration
+ports:
+  web:
+    expose:
+      default: true
+    exposedPort: 80
+    http:
+      redirections:
+        entryPoint:
+          to: websecure
+          scheme: https
+          permanent: true
+  websecure:
+    expose:
+      default: true
+    exposedPort: 443
+    http:
+      tls:
+        enabled: true
+
+# -- IngressClass
+ingressClass:
+  enabled: true
+  isDefaultClass: true
+
+# -- Providers
+providers:
+  kubernetesCRD:
+    enabled: true
+    allowCrossNamespace: false
+  kubernetesIngress:
+    publishedService:
+      enabled: true
+
+# -- Service (MetalLB LoadBalancer)
+# externalTrafficPolicy: Local keeps the real client source IP instead of the
+# node/pod SNAT address. auth-proxy (forwardAuth) decides LAN-vs-Basic from the
+# X-Forwarded-For that Traefik builds from the peer address, so with the default
+# Cluster policy every request would look like 10.0.x.x (RFC1918) and would be
+# silently allowed.
+service:
+  annotations:
+    metallb.universe.tf/address-pool: default-pool
+  spec:
+    type: LoadBalancer
+    externalTrafficPolicy: Local
+
+# -- Dashboard (disabled by default for security)
+api:
+  dashboard: true
+  debug: false
+
+ingressRoute:
+  dashboard:
+    enabled: true
+    # Only expose on websecure (443) — no plain HTTP
+    entryPoints:
+      - websecure
+    matchRule: Host(`traefik.example.com`) && (PathPrefix(`/dashboard`) || PathPrefix(`/api`))
+    services:
+      - name: api@internal
+        kind: TraefikService
+    tls:
+      secretName: traefik-dashboard-tls

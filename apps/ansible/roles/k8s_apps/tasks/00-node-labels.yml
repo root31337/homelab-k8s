@@ -1,0 +1,180 @@
+---
+# =============================================================================
+# 00-node-labels.yml — роли нод: лейблы + tolerations под тейн storage-нод
+#
+# Зачем:
+#   Без лейблов роли планировщик считает storage-ноды (4c / 8GiB, задуманы
+#   только под PV) обычными рабочими нодами, и приложения уезжают на них.
+#   Без tolerations у DaemonSet'ов тейн storage-нод выселит их оттуда —
+#   в первую очередь engine-image и longhorn-csi-plugin, без которых
+#   Longhorn перестаёт планировать реплики на storage.
+#
+# Лейблы ставятся с ПУСТЫМ значением: это конвенция Kubernetes
+# (node-role.kubernetes.io/<role>=). nodeSelector сравнивает значение точно,
+# поэтому в defaults/main.yml используется storage: "".
+#
+# Тейн здесь НЕ ставится — это отдельное решение (см. plans/rebalance-resources.md).
+# =============================================================================
+
+- name: "node-labels | List cluster nodes"
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ kubeconfig_path }}"
+    kind: Node
+  register: _nl_nodes
+  tags: [node_labels]
+
+- name: "node-labels | Build InternalIP -> node name map"
+  ansible.builtin.set_fact:
+    _nl_node_by_ip: >-
+      {{ dict(
+           _nl_nodes.resources
+             | map(attribute='status.addresses')
+             | map('selectattr', 'type', 'equalto', 'InternalIP')
+             | map('first')
+             | map(attribute='address')
+           | zip(_nl_nodes.resources | map(attribute='metadata.name'))) }}
+  tags: [node_labels]
+
+- name: "node-labels | Label worker nodes"
+  ansible.builtin.command:
+    argv:
+      - kubectl
+      - --kubeconfig
+      - "{{ kubeconfig_path }}"
+      - label
+      - node
+      - "{{ _nl_node_by_ip[item] }}"
+      - "node-role.kubernetes.io/worker="
+      - --overwrite
+  loop: "{{ groups['k8s_worker'] | default([]) }}"
+  register: _nl_worker_label
+  changed_when: "'not labeled' not in _nl_worker_label.stdout"
+  tags: [node_labels]
+
+- name: "node-labels | Label storage nodes"
+  ansible.builtin.command:
+    argv:
+      - kubectl
+      - --kubeconfig
+      - "{{ kubeconfig_path }}"
+      - label
+      - node
+      - "{{ _nl_node_by_ip[item] }}"
+      - "node-role.kubernetes.io/storage="
+      - "node.longhorn.io/role=storage"
+      - --overwrite
+  loop: "{{ groups['k8s_storage'] | default([]) }}"
+  register: _nl_storage_label
+  changed_when: "'not labeled' not in _nl_storage_label.stdout"
+  tags: [node_labels]
+
+# -----------------------------------------------------------------------------
+# Longhorn: штатная настройка taint-toleration + подстраховка на DaemonSet'ах.
+#
+# Настройка применяется к компонентам Longhorn только когда все тома detached,
+# а в рабочем кластере они всегда attached. Поэтому tolerations на
+# longhorn-csi-plugin и engine-image-ei-* ставятся напрямую — иначе после
+# тейна Longhorn перестанет размещать реплики на storage-нодах.
+# Патч идемпотентен: если toleration уже есть, DaemonSet не меняется.
+# -----------------------------------------------------------------------------
+
+- name: "node-labels | Check whether Longhorn is installed"
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ kubeconfig_path }}"
+    api_version: v1
+    kind: Namespace
+    name: longhorn-system
+  register: _nl_longhorn_ns
+  tags: [node_labels]
+
+- name: "node-labels | Set Longhorn taint-toleration setting"
+  ansible.builtin.command:
+    argv:
+      - kubectl
+      - --kubeconfig
+      - "{{ kubeconfig_path }}"
+      - -n
+      - longhorn-system
+      - patch
+      - settings.longhorn.io
+      - taint-toleration
+      - --type=merge
+      - -p
+      - '{"value":"node.longhorn.io/role=storage:NoSchedule"}'
+  register: _nl_lh_setting
+  changed_when: _nl_lh_setting.rc == 0
+  when: _nl_longhorn_ns.resources | length > 0
+  tags: [node_labels]
+
+- name: "node-labels | Ensure storage toleration on Longhorn DaemonSets"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      set -euo pipefail
+      KUBECTL="kubectl --kubeconfig {{ kubeconfig_path }}"
+      TOL='{"key":"node.longhorn.io/role","operator":"Equal","value":"storage","effect":"NoSchedule"}'
+
+      ds_names=$(
+        $KUBECTL -n longhorn-system get ds -l longhorn.io/component=engine-image \
+          -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}'
+        echo longhorn-csi-plugin
+      )
+
+      for ds in $ds_names; do
+        if $KUBECTL -n longhorn-system get ds "$ds" \
+             -o jsonpath='{range .spec.template.spec.tolerations[*]}{.key}{"\n"}{end}' \
+           | grep -qx 'node.longhorn.io/role'; then
+          echo "RESULT=ok $ds"
+        else
+          $KUBECTL -n longhorn-system patch ds "$ds" --type=json \
+            -p "[{\"op\":\"add\",\"path\":\"/spec/template/spec/tolerations/-\",\"value\":$TOL}]" >/dev/null
+          echo "RESULT=patched $ds"
+        fi
+      done
+  register: _nl_ds_patch
+  changed_when: "'RESULT=patched' in _nl_ds_patch.stdout"
+  when: _nl_longhorn_ns.resources | length > 0
+  tags: [node_labels]
+
+# -----------------------------------------------------------------------------
+# Longhorn: где планировщику разрешено класть реплики.
+#
+# Диски нод — один общий пул по умолчанию: при установке Longhorn регистрирует
+# КАЖДУЮ ноду как ноду хранилища. Worker-диск 77 GiB делится между containerd
+# (образы), journald и репликами, поэтому 147 GiB провиженного (63%) вывели
+# воркеры на 83-85% занятости 2026-12-10 и дали DiskPressure (kubelet выселяет
+# при imagefs.available < 15%). Storage-ноды для этого и существуют: 242 GiB.
+#
+# Решение: диск воркера остаётся зарегистрированным (он валиден и уже держит
+# реплики, которые нельзя рвать без rebuild), но allowScheduling=false — новые
+# реплики туда не приезжают, существующие живут. Обратимо: тот же патч со
+# значением true. Для крупных томов (>10 GiB) это единственная страховка от
+# повторного DiskPressure: они не помещаются на 80 GiB рядом с образами.
+# -----------------------------------------------------------------------------
+- name: "node-labels | Freeze Longhorn scheduling on worker disks"
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      set -euo pipefail
+      KUBECTL=(kubectl --kubeconfig {{ kubeconfig_path }})
+      NODES="{{ _nl_node_by_ip | dict2items | selectattr('key', 'in', groups['k8s_worker'] | default([])) | map(attribute='value') | join(' ') }}"
+      changed=""
+      for node in $NODES; do
+        json=$("${KUBECTL[@]}" -n longhorn-system get nodes.longhorn.io "$node" -o json)
+        while IFS= read -r disk; do
+          [ -z "$disk" ] && continue
+          patch=$(printf '{"spec":{"disks":{"%s":{"allowScheduling":false}}}}' "$disk")
+          "${KUBECTL[@]}" -n longhorn-system patch nodes.longhorn.io "$node" \
+            --type=merge -p "$patch" >/dev/null
+          changed="$changed$node/$disk "
+        done < <(printf '%s' "$json" | python3 -c 'import json,sys; d=json.load(sys.stdin)["spec"]["disks"]; print("\n".join(k for k,v in d.items() if v.get("allowScheduling", True)))')
+      done
+      if [ -z "$changed" ]; then
+        echo "RESULT=ok"
+      else
+        echo "RESULT=patched $changed"
+      fi
+  register: _nl_lh_freeze
+  changed_when: "'RESULT=patched' in _nl_lh_freeze.stdout"
+  when: _nl_longhorn_ns.resources | length > 0
+  tags: [node_labels]

@@ -1,0 +1,256 @@
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ ai_agent_namespace }}
+  labels:
+    name: {{ ai_agent_namespace }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ollama-pvc
+  namespace: {{ ai_agent_namespace }}
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: {{ ai_agent_storage_class }}
+  resources:
+    requests:
+      storage: {{ ai_agent_storage }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ollama
+  namespace: {{ ai_agent_namespace }}
+  labels:
+    app: ollama
+spec:
+  replicas: {{ ai_agent_ollama_replicas }}
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: ollama
+  template:
+    metadata:
+      labels:
+        app: ollama
+        app.kubernetes.io/name: ollama
+        app.kubernetes.io/part-of: ai-devops
+    spec:
+      # Keep the model on workers: masters are tainted and storage nodes are 8 GB.
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: node-role.kubernetes.io/control-plane
+                    operator: DoesNotExist
+                  - key: kubernetes.io/hostname
+                    operator: NotIn
+                    values:
+                      - k8s-cluster-storage-1
+                      - k8s-cluster-storage-2
+                      - k8s-cluster-storage-3
+      initContainers:
+        - name: pull-model
+          image: {{ ai_agent_ollama_image }}
+          command:
+            - /bin/sh
+            - -c
+            - |
+              ollama serve >/tmp/ollama-init.log 2>&1 &
+              for i in $(seq 1 30); do
+                ollama list >/dev/null 2>&1 && break
+                sleep 2
+              done
+              ollama pull {{ ai_agent_model }}
+              pkill ollama || true
+          volumeMounts:
+            - name: ollama-data
+              mountPath: /root/.ollama
+      containers:
+        - name: ollama
+          image: {{ ai_agent_ollama_image }}
+          ports:
+            - containerPort: 11434
+              name: http
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - name: OLLAMA_HOST
+              value: "0.0.0.0:11434"
+            - name: OLLAMA_KEEP_ALIVE
+              value: "24h"
+          resources:
+            requests:
+              cpu: {{ ai_agent_cpu_request }}
+              memory: {{ ai_agent_ollama_memory_request }}
+            limits:
+              cpu: {{ ai_agent_cpu_limit }}
+              memory: {{ ai_agent_ollama_memory_limit }}
+          volumeMounts:
+            - name: ollama-data
+              mountPath: /root/.ollama
+          readinessProbe:
+            httpGet:
+              path: /api/tags
+              port: 11434
+            initialDelaySeconds: 20
+            periodSeconds: 15
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /api/tags
+              port: 11434
+            initialDelaySeconds: 120
+            periodSeconds: 30
+            failureThreshold: 5
+      volumes:
+        - name: ollama-data
+          persistentVolumeClaim:
+            claimName: ollama-pvc
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ollama
+  namespace: {{ ai_agent_namespace }}
+spec:
+  selector:
+    app: ollama
+  ports:
+    - name: http
+      port: 11434
+      targetPort: 11434
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ai-devops-api
+  namespace: {{ ai_agent_namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: ai-devops-api-reader
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "pods/log", "events", "services", "configmaps", "namespaces", "nodes"]
+    verbs: ["get", "list"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets", "daemonsets", "replicasets"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: ai-devops-api-reader
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: ai-devops-api-reader
+subjects:
+  - kind: ServiceAccount
+    name: ai-devops-api
+    namespace: {{ ai_agent_namespace }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ai-devops-api
+  namespace: {{ ai_agent_namespace }}
+  labels:
+    app: ai-devops-api
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ai-devops-api
+  template:
+    metadata:
+      labels:
+        app: ai-devops-api
+        app.kubernetes.io/name: ai-devops-api
+        app.kubernetes.io/part-of: ai-devops
+    spec:
+      serviceAccountName: ai-devops-api
+      containers:
+        - name: api
+          image: "{{ ai_agent_image }}:{{ ai_agent_image_tag }}"
+          ports:
+            - containerPort: 8000
+              name: http
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - name: OLLAMA_URL
+              value: "{{ ai_agent_ollama_url }}"
+            - name: MODEL
+              value: "{{ ai_agent_model }}"
+            - name: DEFAULT_NAMESPACE
+              value: "{{ ai_agent_namespace }}"
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 30
+            periodSeconds: 30
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ai-devops-api
+  namespace: {{ ai_agent_namespace }}
+spec:
+  selector:
+    app: ai-devops-api
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8000
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: ai-devops-api
+  namespace: {{ ai_agent_namespace }}
+  annotations:
+    traefik.ingress.kubernetes.io/router.entrypoints: websecure
+    traefik.ingress.kubernetes.io/router.middlewares: "{{ access_control_middleware }}"
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+spec:
+  ingressClassName: traefik
+  tls:
+    - hosts:
+        - {{ ai_agent_host }}
+      secretName: ai-devops-tls
+  rules:
+    - host: {{ ai_agent_host }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: ai-devops-api
+                port:
+                  number: 80

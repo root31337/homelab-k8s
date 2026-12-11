@@ -1,0 +1,156 @@
+---
+# =============================================================================
+# etcd request ceiling: allow objects up to 2 MiB through the storage layer
+#
+# Background (2026-12-10): kube-apiserver's gRPC client to etcd (etcd
+# client/v3) hard-caps one request at 2 MiB (`defaultMaxCallSendMsgSize = 1<<21
+# = 2097152`). There is NO apiserver flag to raise it (kube-apiserver v1.36.3
+# has no --max-request-bytes; adding one crashes the apiserver with "unknown
+# flag"). etcd's own --max-request-bytes only affects the SERVER side, so it
+# cannot push the write ceiling above the client's 2 MiB cap.
+#
+#   writing a >2 MiB object (e.g. a trivy VulnerabilityReport for a huge
+#   image) fails with:
+#     rpc error: code = ResourceExhausted desc = trying to send message
+#       larger than max (2236683 vs. 2097152)
+#
+# What this playbook does: raises etcd --max-request-bytes from the kubeadm
+# default (1.5 MiB) to 10 MiB. The apiserver client still refuses >2 MiB, but
+# this closes the gap for objects sized BETWEEN the etcd default (1.5 MiB) and
+# the client cap (2 MiB) — otherwise etcd would reject writes in that range.
+# Objects above 2 MiB cannot be stored regardless, by design.
+#
+# So this playbook does NOT (and cannot) fix the trivy hot-loop for workloads
+# whose report exceeds 2 MiB; the correct fix for those is to stop scanning
+# that workload (annotate it trivy.skip=true). See the note in docs/SERVICES.md.
+#
+# Masters are processed SERIAL: each etcd member restarts and briefly loses
+# leadership, with 3 members quorum (2/3) is never at risk.
+#
+# IMPORTANT: `kubeadm upgrade apply` regenerates /etc/kubernetes/manifests and
+# drops this flag again. Re-run this playbook after every cluster upgrade
+# (same caveat as playbooks/control_plane_metrics.yml).
+#
+# Usage (from the ansible/ directory):
+#   ansible-playbook playbooks/control_plane_etcd_request_bytes.yml \
+#     --vault-password-file ~/.vault-password
+# =============================================================================
+
+- name: Raise the etcd request ceiling on the masters
+  hosts: k8s_master
+  become: true
+  serial: 1
+  gather_facts: false
+
+  vars:
+    manifests_dir: /etc/kubernetes/manifests
+    admin_kubeconfig: /etc/kubernetes/admin.conf
+    max_request_bytes: 10485760
+
+  tasks:
+    - name: Wait for a healthy cluster before touching this master
+      ansible.builtin.command:
+        cmd: kubectl --kubeconfig={{ admin_kubeconfig }} get --raw /readyz
+      register: _readyz_before
+      changed_when: false
+      retries: 30
+      delay: 10
+      until: _readyz_before.rc == 0
+
+    # lineinfile with a regexp replaces an existing flag and inserts the line
+    # after the anchor when it is absent, so the task is idempotent either way.
+    - name: Set etcd --max-request-bytes
+      ansible.builtin.lineinfile:
+        path: "{{ manifests_dir }}/etcd.yaml"
+        regexp: '^\s+- --max-request-bytes='
+        line: "    - --max-request-bytes={{ max_request_bytes }}"
+        insertafter: '^\s+- --listen-peer-urls='
+      register: _etcd_manifest
+
+    # The kubelet restarts static pods on manifest change by itself; wait for
+    # the API and for this node's etcd member to come back instead of sleeping.
+    - name: Wait for the API server to be ready again
+      ansible.builtin.command:
+        cmd: kubectl --kubeconfig={{ admin_kubeconfig }} get --raw /readyz
+      register: _readyz_after
+      changed_when: false
+      retries: 40
+      delay: 10
+      until: _readyz_after.rc == 0
+
+    # Note: the static-pod *mirror* object in the API keeps the spec it was
+    # created with, so it cannot be used to read the live flags; the container
+    # runtime is the source of truth after the restart.
+    - name: Wait until the restarted etcd runs with the new ceiling
+      ansible.builtin.shell: |
+        set -o pipefail
+        cid=$(crictl ps --name etcd -q | head -1)
+        test -n "$cid"
+        crictl inspect "$cid" | grep -c 'max-request-bytes={{ max_request_bytes }}'
+      args:
+        executable: /bin/bash
+      register: _etcd_live_flag
+      changed_when: false
+      retries: 40
+      delay: 10
+      # the flag shows up more than once in the inspect JSON (runtime spec and
+      # the resolved config), so any hit means the container is running it
+      until: _etcd_live_flag.stdout | trim | int >= 1
+
+    - name: Report what changed on this master
+      ansible.builtin.debug:
+        msg: >-
+          etcd={{ _etcd_manifest.changed }}
+          live-flag-hits={{ _etcd_live_flag.stdout | trim }}
+
+- name: Verify all three etcd members came back with the new ceiling
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars_files:
+    - ../roles/k8s_apps/defaults/main.yml
+
+  tasks:
+    - name: Check the cluster is ready and all three etcd members are Running
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig_path }}"
+        api_version: v1
+        kind: Pod
+        namespace: kube-system
+        label_selectors:
+          - component=etcd
+      register: _etcd_pods
+      until: >-
+        _etcd_pods.resources | length == 3 and
+        _etcd_pods.resources | selectattr('status.phase', 'equalto', 'Running') | list | length == 3
+      retries: 30
+      delay: 10
+
+    # Mirror-pod specs are stale by design (see the crictl check above), so the
+    # live flag is asserted per master in the previous play. Here only cluster
+    # health is confirmed.
+    - name: Assert three running etcd members
+      ansible.builtin.assert:
+        that:
+          - _etcd_pods.resources | length == 3
+          - _etcd_pods.resources | selectattr('status.phase', 'equalto', 'Running') | list | length == 3
+        fail_msg: "etcd members are not all Running"
+        success_msg: "3/3 etcd members Running"
+
+    - name: Verify the API server reports ready
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig_path }}"
+        api_version: v1
+        kind: Pod
+        namespace: kube-system
+        label_selectors:
+          - component=kube-apiserver
+      register: _apiserver_pods
+
+    - name: Print member names and phases
+      ansible.builtin.debug:
+        msg: >-
+          etcd={{ _etcd_pods.resources | map(attribute='metadata.name') | list
+                   | zip(_etcd_pods.resources | map(attribute='status.phase') | list) | list }}
+          apiserver={{ _apiserver_pods.resources | length }}

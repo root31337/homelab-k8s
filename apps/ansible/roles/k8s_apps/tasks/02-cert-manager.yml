@@ -1,0 +1,384 @@
+---
+# =============================================================================
+# Step 2: cert-manager resources
+#
+# cert-manager is installed via Helm from the jetstack repo.
+# This file then creates the internal self-signed CA chain and wildcard certificate
+# that all app ingresses reference.
+#
+# Resources:
+#   1. "selfsigned-issuer" ClusterIssuer — self-signed root
+#   2. "selfsigned-ca" Certificate in cert-manager ns — our Homelab CA cert
+#   3. "homelab-ca-issuer" ClusterIssuer — signed by the self-signed CA
+#   4. "wildcard-tls" Certificate in cert-manager ns — wildcard TLS cert
+#   5. Copy wildcard-tls secret to all namespaces that need it
+# =============================================================================
+
+- name: "cert-manager | Load vars"
+  ansible.builtin.include_vars: cert-manager.yml
+  tags: [cert-manager]
+
+- name: "cert-manager | Verify cert-manager namespace exists"
+  kubernetes.core.k8s:
+    name: "{{ cert_manager_namespace }}"
+    api_version: v1
+    kind: Namespace
+    state: present
+    kubeconfig: "{{ kubeconfig_path }}"
+  tags: [cert-manager]
+
+# cert-manager was installed by the bootstrap script (setup-cluster.sh)
+# via static manifest before Ansible runs. Helm requires ownership metadata
+# on existing resources to adopt them. Label + annotate any resources that
+# lack the Helm ownership metadata so Helm can adopt them gracefully.
+- name: "cert-manager | Adopt existing resources for Helm ownership"
+  ansible.builtin.shell: |
+    set -e
+    # Label ServiceAccounts (the primary conflict observed)
+    for sa in cert-manager cert-manager-cainjector cert-manager-webhook; do
+      if kubectl --kubeconfig {{ kubeconfig_path }} get sa "$sa" -n {{ cert_manager_namespace }} &>/dev/null; then
+        kubectl --kubeconfig {{ kubeconfig_path }} label sa "$sa" -n {{ cert_manager_namespace }} \
+          --overwrite app.kubernetes.io/managed-by=Helm
+        kubectl --kubeconfig {{ kubeconfig_path }} annotate sa "$sa" -n {{ cert_manager_namespace }} \
+          --overwrite meta.helm.sh/release-name=cert-manager
+        kubectl --kubeconfig {{ kubeconfig_path }} annotate sa "$sa" -n {{ cert_manager_namespace }} \
+          --overwrite meta.helm.sh/release-namespace={{ cert_manager_namespace }}
+      fi
+    done
+    # Also adopt Secrets that the bootstrap manifest created (if any)
+    for secret in $(kubectl --kubeconfig {{ kubeconfig_path }} get secrets -n {{ cert_manager_namespace }} \
+      -l '!app.kubernetes.io/managed-by' -o name 2>/dev/null | grep -v kube-root-ca); do
+      kubectl --kubeconfig {{ kubeconfig_path }} label --overwrite "$secret" -n {{ cert_manager_namespace }} \
+        app.kubernetes.io/managed-by=Helm
+      kubectl --kubeconfig {{ kubeconfig_path }} annotate --overwrite "$secret" -n {{ cert_manager_namespace }} \
+        meta.helm.sh/release-name=cert-manager
+      kubectl --kubeconfig {{ kubeconfig_path }} annotate --overwrite "$secret" -n {{ cert_manager_namespace }} \
+        meta.helm.sh/release-namespace={{ cert_manager_namespace }}
+    done
+    # Adopt ConfigMaps (webhook-ca may exist)
+    for cm in $(kubectl --kubeconfig {{ kubeconfig_path }} get configmap -n {{ cert_manager_namespace }} \
+      -l '!app.kubernetes.io/managed-by' -o name 2>/dev/null | grep -v kube-root-ca); do
+      kubectl --kubeconfig {{ kubeconfig_path }} label --overwrite "$cm" -n {{ cert_manager_namespace }} \
+        app.kubernetes.io/managed-by=Helm
+      kubectl --kubeconfig {{ kubeconfig_path }} annotate --overwrite "$cm" -n {{ cert_manager_namespace }} \
+        meta.helm.sh/release-name=cert-manager
+      kubectl --kubeconfig {{ kubeconfig_path }} annotate --overwrite "$cm" -n {{ cert_manager_namespace }} \
+        meta.helm.sh/release-namespace={{ cert_manager_namespace }}
+    done
+    # Adopt cluster-scoped resources (CRDs, ClusterRoles, ClusterRoleBindings, webhooks)
+    # cert-manager bootstraps many of these and Helm requires ownership metadata.
+    for restype in crd clusterrole clusterrolebinding validatingwebhookconfiguration mutatingwebhookconfiguration; do
+      for res in $(kubectl --kubeconfig {{ kubeconfig_path }} get "$restype" \
+        -l '!app.kubernetes.io/managed-by' -o name 2>/dev/null | grep cert-manager); do
+        kubectl --kubeconfig {{ kubeconfig_path }} label --overwrite "$res" \
+          app.kubernetes.io/managed-by=Helm
+        kubectl --kubeconfig {{ kubeconfig_path }} annotate --overwrite "$res" \
+          meta.helm.sh/release-name=cert-manager
+        kubectl --kubeconfig {{ kubeconfig_path }} annotate --overwrite "$res" \
+          meta.helm.sh/release-namespace={{ cert_manager_namespace }}
+      done
+    done
+    # Adopt namespace-scoped resources in cert-manager and kube-system namespaces
+    # (cert-manager creates roles in kube-system for leader election)
+    for restype in role rolebinding serviceaccount secret configmap service deployment; do
+      for ns in {{ cert_manager_namespace }} kube-system; do
+        for res in $(kubectl --kubeconfig {{ kubeconfig_path }} get "$restype" -n "$ns" \
+          -l '!app.kubernetes.io/managed-by' -o name 2>/dev/null | grep cert-manager); do
+          kubectl --kubeconfig {{ kubeconfig_path }} label --overwrite "$res" -n "$ns" \
+            app.kubernetes.io/managed-by=Helm
+          kubectl --kubeconfig {{ kubeconfig_path }} annotate --overwrite "$res" -n "$ns" \
+            meta.helm.sh/release-name=cert-manager
+          kubectl --kubeconfig {{ kubeconfig_path }} annotate --overwrite "$res" -n "$ns" \
+            meta.helm.sh/release-namespace={{ cert_manager_namespace }}
+        done
+      done
+    done
+  # kubectl prints "<kind>/<name> labeled" only when a label actually changed
+  # (no-ops print "<kind>/<name> not labeled"), so report drift truthfully
+  # instead of `changed_when: true`.
+  changed_when: >-
+    _adopt_result.stdout_lines
+    | select('match', '^\S+ labeled$')
+    | list | length > 0
+  register: _adopt_result
+  failed_when: false
+  when: cert_manager_namespace is defined
+  tags: [cert-manager]
+
+# ── cert-manager is adopted from the bootstrap static install ──────────────
+# Helm 4.2.1 uses server-side apply by default. The bootstrap created resources
+# with "kubectl-client-side-apply" field manager, causing SSA conflicts.
+# The kubernetes.core.helm Ansible module does NOT expose --force-conflicts,
+# so we run helm directly.
+- name: "cert-manager | Create temp file for Helm values"
+  ansible.builtin.tempfile:
+    state: file
+    suffix: .yml
+  register: _cm_helm_values_file
+  # temp-file plumbing, not cluster state
+  changed_when: false
+  tags: [cert-manager]
+
+- name: "cert-manager | Write Helm values to temp file"
+  ansible.builtin.copy:
+    content: "{{ cert_manager_helm_values | to_nice_yaml }}"
+    dest: "{{ _cm_helm_values_file.path }}"
+  changed_when: false
+  tags: [cert-manager]
+
+- name: "cert-manager | Install cert-manager via Helm"
+  ansible.builtin.shell: |
+    set -e
+    helm upgrade --install cert-manager jetstack/cert-manager \
+      --namespace "{{ cert_manager_namespace }}" \
+      --kubeconfig "{{ kubeconfig_path }}" \
+      --values "{{ _cm_helm_values_file.path }}" \
+      --reset-values \
+      --force-conflicts \
+      --take-ownership \
+      --history-max 10 \
+      {% if cert_manager_chart_version is defined %}--version {{ cert_manager_chart_version }}{% endif %}
+  register: _cert_mgr_helm
+  until: _cert_mgr_helm is success
+  retries: 3
+  tags: [cert-manager]
+
+- name: "cert-manager | Clean up temp Helm values file"
+  ansible.builtin.file:
+    path: "{{ _cm_helm_values_file.path }}"
+    state: absent
+  when: _cm_helm_values_file.path is defined
+  changed_when: false
+  tags: [cert-manager]
+
+- name: "cert-manager | Wait for cert-manager deployment to be ready"
+  kubernetes.core.k8s_info:
+    api: v1
+    kind: Pod
+    namespace: "{{ cert_manager_namespace }}"
+    label_selectors:
+      - "app.kubernetes.io/component=controller"
+    kubeconfig: "{{ kubeconfig_path }}"
+  register: _cert_mgr_pods
+  until: >
+    _cert_mgr_pods.resources |
+    selectattr('status.phase', 'equalto', 'Running') |
+    list | length > 0
+  retries: "{{ cert_manager_wait_retries }}"
+  delay: "{{ cert_manager_wait_delay }}"
+  tags: [cert-manager]
+
+# ── Let's Encrypt DNS-01 via Cloudflare ───────────────────────────────────
+# The token comes from Terraform (var.cloudflare_api_token) via the
+# CLOUDFLARE_API_TOKEN env var. These tasks make token rotation reproducible:
+# change the variable, run `terraform apply` (the deploy_apps null_resource is
+# retriggered by the token hash) and the secret + ClusterIssuer are reconciled.
+- name: "cert-manager | Warn when cloudflare_api_token is empty"
+  ansible.builtin.debug:
+    msg: >-
+      cloudflare_api_token is empty — skipping the Cloudflare token secret and
+      the letsencrypt-prod ClusterIssuer. Set cloudflare_api_token in your
+      tfvars to enable DNS-01 certificates.
+  when: cert_manager_cloudflare_api_token | default('') | length == 0
+  tags: [cert-manager]
+
+- name: "cert-manager | Reconcile Cloudflare API token secret"
+  kubernetes.core.k8s:
+    state: present
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: "{{ cert_manager_cloudflare_secret_name }}"
+        namespace: "{{ cert_manager_namespace }}"
+        labels:
+          app.kubernetes.io/managed-by: ansible
+      type: Opaque
+      # dict is rendered as a Jinja expression so the key is templated too
+      stringData: "{{ {cert_manager_cloudflare_secret_key: cert_manager_cloudflare_api_token} }}"
+  no_log: true
+  when: cert_manager_cloudflare_api_token | default('') | length > 0
+  tags: [cert-manager]
+
+- name: "cert-manager | Reconcile letsencrypt-prod ClusterIssuer (Cloudflare DNS-01)"
+  kubernetes.core.k8s:
+    state: present
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      apiVersion: cert-manager.io/v1
+      kind: ClusterIssuer
+      metadata:
+        name: "{{ cert_manager_letsencrypt_issuer }}"
+      spec:
+        acme:
+          server: "{{ cert_manager_acme_server }}"
+          email: "{{ cert_manager_acme_email }}"
+          privateKeySecretRef:
+            name: "{{ cert_manager_letsencrypt_issuer }}-account-key"
+          solvers:
+            - dns01:
+                cloudflare:
+                  apiTokenSecretRef:
+                    name: "{{ cert_manager_cloudflare_secret_name }}"
+                    key: "{{ cert_manager_cloudflare_secret_key }}"
+  when: cert_manager_cloudflare_api_token | default('') | length > 0
+  tags: [cert-manager]
+
+- name: "cert-manager | Wait for letsencrypt-prod ClusterIssuer to become Ready"
+  kubernetes.core.k8s_info:
+    api: cert-manager.io/v1
+    kind: ClusterIssuer
+    name: "{{ cert_manager_letsencrypt_issuer }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+  register: _le_issuer
+  until: >
+    (_le_issuer.resources | default([]) | length > 0) and
+    (_le_issuer.resources[0].status.conditions | default([]) |
+     selectattr('type', 'equalto', 'Ready') |
+     selectattr('status', 'equalto', 'True') | list | length > 0)
+  retries: 30
+  delay: 10
+  when: cert_manager_cloudflare_api_token | default('') | length > 0
+  tags: [cert-manager]
+
+- name: "cert-manager | Create selfsigned-issuer ClusterIssuer"
+  kubernetes.core.k8s:
+    state: present
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      apiVersion: cert-manager.io/v1
+      kind: ClusterIssuer
+      metadata:
+        name: selfsigned-issuer
+      spec:
+        selfSigned: {}
+  tags: [cert-manager]
+
+- name: "cert-manager | Create selfsigned-ca Certificate (Homelab CA)"
+  kubernetes.core.k8s:
+    state: present
+    kubeconfig: "{{ kubeconfig_path }}"
+    namespace: "{{ cert_manager_namespace }}"
+    definition:
+      apiVersion: cert-manager.io/v1
+      kind: Certificate
+      metadata:
+        name: selfsigned-ca
+        namespace: "{{ cert_manager_namespace }}"
+      spec:
+        isCA: true
+        commonName: "Homelab CA"
+        secretName: "{{ cert_manager_selfsigned_ca.secret_name }}"
+        privateKey:
+          algorithm: "{{ cert_manager_selfsigned_ca.algorithm }}"
+          size: "{{ cert_manager_selfsigned_ca.size }}"
+        issuerRef:
+          name: selfsigned-issuer
+          kind: ClusterIssuer
+  tags: [cert-manager]
+
+- name: "cert-manager | Create homelab-ca-issuer ClusterIssuer"
+  kubernetes.core.k8s:
+    state: present
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      apiVersion: cert-manager.io/v1
+      kind: ClusterIssuer
+      metadata:
+        name: homelab-ca-issuer
+      spec:
+        ca:
+          secretName: "{{ cert_manager_selfsigned_ca.secret_name }}"
+  tags: [cert-manager]
+
+- name: "cert-manager | Create wildcard-tls Certificate"
+  kubernetes.core.k8s:
+    state: present
+    kubeconfig: "{{ kubeconfig_path }}"
+    namespace: "{{ cert_manager_namespace }}"
+    definition:
+      apiVersion: cert-manager.io/v1
+      kind: Certificate
+      metadata:
+        name: wildcard-tls
+        namespace: "{{ cert_manager_namespace }}"
+      spec:
+        secretName: "{{ cert_manager_wildcard.secret_name }}"
+        commonName: "{{ cert_manager_wildcard.common_name }}"
+        dnsNames: "{{ cert_manager_wildcard.dns_names }}"
+        issuerRef:
+          name: homelab-ca-issuer
+          kind: ClusterIssuer
+  tags: [cert-manager]
+
+- name: "cert-manager | Wait for wildcard-tls certificate to be issued"
+  kubernetes.core.k8s_info:
+    api: cert-manager.io/v1
+    kind: Certificate
+    name: wildcard-tls
+    namespace: "{{ cert_manager_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+  register: _wildcard_cert
+  until: >
+    _wildcard_cert.resources |
+    selectattr('status.conditions', 'defined') |
+    map(attribute='status.conditions') |
+    flatten |
+    selectattr('type', 'equalto', 'Ready') |
+    selectattr('status', 'equalto', 'True') |
+    list | length > 0
+  retries: "{{ cert_manager_wait_retries }}"
+  delay: "{{ cert_manager_wait_delay }}"
+  tags: [cert-manager]
+
+- name: "cert-manager | Read source wildcard-tls secret"
+  kubernetes.core.k8s_info:
+    api: v1
+    kind: Secret
+    name: "{{ cert_manager_wildcard.secret_name }}"
+    namespace: "{{ cert_manager_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+  register: _source_wildcard_secret
+  tags: [cert-manager]
+
+- name: "cert-manager | Copy wildcard-tls secret to all app namespaces"
+  kubernetes.core.k8s:
+    state: present
+    kubeconfig: "{{ kubeconfig_path }}"
+    namespace: "{{ item }}"
+    definition:
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: "{{ cert_manager_wildcard.secret_name }}"
+        namespace: "{{ item }}"
+      type: kubernetes.io/tls
+      data:
+        tls.crt: "{{ _source_wildcard_secret.resources[0].data['tls.crt'] }}"
+        tls.key: "{{ _source_wildcard_secret.resources[0].data['tls.key'] }}"
+  loop: "{{ required_namespaces | reject('equalto', cert_manager_namespace) | list }}"
+  loop_control:
+    label: "{{ item }}"
+  tags: [cert-manager]
+
+# ── Traefik Dashboard TLS Certificate ────────────────────────────────────
+- name: "cert-manager | Apply Traefik dashboard TLS Certificate"
+  kubernetes.core.k8s:
+    state: present
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      apiVersion: cert-manager.io/v1
+      kind: Certificate
+      metadata:
+        name: traefik-dashboard-tls
+        namespace: traefik
+      spec:
+        secretName: traefik-dashboard-tls
+        issuerRef:
+          name: letsencrypt-prod
+          kind: ClusterIssuer
+        commonName: traefik.example.com
+        dnsNames:
+          - traefik.example.com
+  tags: [cert-manager]

@@ -1,0 +1,212 @@
+# Portal — landing page with links to all cluster services
+#
+# Доступ: basic-auth middleware ставится так же, как на остальные ingress
+# (13-access-control.yml обходит ВСЕ Traefik-ingress). Для LAN/VPN auth-proxy
+# пропускает без пароля, так что «публичность» портала не ломается.
+
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: portal
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: portal-html
+  namespace: portal
+data:
+  index.html: |
+    <!DOCTYPE html>
+    <html lang="ru">
+    <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>SecureIT Zone — Homelab Portal</title>
+    <style>
+    *{margin:0;padding:0;box-sizing:border-box}
+    body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#0f172a;color:#e2e8f0;min-height:100vh}
+    .header{background:linear-gradient(135deg,#1e293b,#0f172a);padding:3rem 2rem;text-align:center;border-bottom:1px solid #334155}
+    .header h1{font-size:2.5rem;font-weight:700;background:linear-gradient(135deg,#38bdf8,#818cf8);-webkit-background-clip:text;-webkit-text-fill-color:transparent}
+    .header p{color:#94a3b8;margin-top:.5rem;font-size:1.1rem}
+    .container{max-width:1200px;margin:0 auto;padding:2rem}
+    .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:1.5rem}
+    .card{background:#1e293b;border-radius:12px;padding:1.5rem;border:1px solid #334155;transition:all .2s}
+    .card:hover{border-color:#38bdf8;transform:translateY(-2px);box-shadow:0 8px 24px rgba(56,189,248,.1)}
+    .card-icon{font-size:2rem;margin-bottom:.75rem}
+    .card h3{font-size:1.2rem;font-weight:600;margin-bottom:.5rem}
+    .card h3 a{color:#38bdf8;text-decoration:none}
+    .card h3 a:hover{text-decoration:underline}
+    .card p{color:#94a3b8;font-size:.9rem;line-height:1.5}
+    .card .tags{margin-top:.75rem;display:flex;gap:.5rem;flex-wrap:wrap}
+    .card .tag{background:#0f172a;color:#64748b;padding:.2rem .6rem;border-radius:4px;font-size:.75rem;border:1px solid #334155}
+    .section-title{font-size:1.5rem;font-weight:600;margin:2rem 0 1rem;color:#e2e8f0}
+    .footer{text-align:center;padding:2rem;color:#475569;font-size:.85rem;border-top:1px solid #1e293b;margin-top:2rem}
+    </style>
+    </head>
+    <body>
+    <div class="header">
+    <h1>SecureIT Zone</h1>
+    <p>Private homelab cluster — services &amp; tools</p>
+    </div>
+    <div class="container">
+    <h2 class="section-title">AI &amp; Automation</h2>
+    <div class="grid">
+    <div class="card"><div class="card-icon">🤖</div><h3><a href="https://ai.example.com" target="_blank">AI DevOps Agent</a></h3><p>AI-powered DevOps assistant — automate cluster operations.</p><div class="tags"><span class="tag">ai</span><span class="tag">automation</span></div></div>
+    <div class="card"><div class="card-icon">🔄</div><h3><a href="https://n8n.example.com" target="_blank">n8n</a></h3><p>Workflow automation — connect services, automate tasks.</p><div class="tags"><span class="tag">automation</span><span class="tag">workflow</span></div></div>
+    <div class="card"><div class="card-icon">⚙️</div><h3><a href="https://semaphore.example.com" target="_blank">Semaphore</a></h3><p>Ansible UI — web interface for running playbooks.</p><div class="tags"><span class="tag">ansible</span><span class="tag">devops</span></div></div>
+    </div>
+    <h2 class="section-title">Monitoring &amp; Observability</h2>
+    <div class="grid">
+    <div class="card"><div class="card-icon">☸️</div><h3><a href="https://grafana.example.com" target="_blank">Grafana</a></h3><p>Cluster monitoring dashboards — metrics and alerts.</p></div>
+    <div class="card"><div class="card-icon">📊</div><h3><a href="https://prometheus.example.com" target="_blank">Prometheus</a></h3><p>Time-series metrics and alerting.</p></div>
+    <div class="card"><div class="card-icon">🔔</div><h3><a href="https://alertmanager.example.com" target="_blank">Alertmanager</a></h3><p>Alert routing and notification delivery.</p></div>
+    <div class="card"><div class="card-icon">🔍</div><h3><a href="https://karma.example.com" target="_blank">Karma</a></h3><p>Unified alertmanager dashboard.</p></div>
+    <div class="card"><div class="card-icon">❤️</div><h3><a href="https://uptime-kuma.example.com" target="_blank">Uptime Kuma</a></h3><p>Uptime monitoring and status page.</p></div>
+    <div class="card"><div class="card-icon">📦</div><h3><a href="https://loki.example.com" target="_blank">Loki</a></h3><p>Log aggregation and querying.</p></div>
+    <div class="card"><div class="card-icon">🔎</div><h3><a href="https://opensearch.example.com" target="_blank">OpenSearch</a></h3><p>Full-text search and analytics.</p></div>
+    <div class="card"><div class="card-icon">📋</div><h3><a href="https://opensearch-dashboards.example.com" target="_blank">OpenSearch Dashboards</a></h3><p>Visualization for OpenSearch.</p></div>
+    </div>
+    <h2 class="section-title">Cluster Management</h2>
+    <div class="grid">
+    <div class="card"><div class="card-icon">🖥️</div><h3><a href="https://headlamp.example.com" target="_blank">Headlamp</a></h3><p>Modern Kubernetes web UI — manage pods, deployments, logs.</p></div>
+    <div class="card"><div class="card-icon">🚦</div><h3><a href="https://traefik.example.com/dashboard/" target="_blank">Traefik Dashboard</a></h3><p>Ingress controller — routes, services, TLS config.</p></div>
+    <div class="card"><div class="card-icon">🔑</div><h3><a href="https://keycloak.example.com" target="_blank">Keycloak</a></h3><p>SSO, OAuth2, OpenID Connect provider.</p></div>
+    <div class="card"><div class="card-icon">🛡️</div><h3><a href="https://vault.example.com" target="_blank">Vault</a></h3><p>Secrets management — API keys, passwords, certificates.</p></div>
+    <div class="card"><div class="card-icon">🚀</div><h3><a href="https://argo-workflows.example.com" target="_blank">Argo Workflows</a></h3><p>Kuber-native workflow engine for CI/CD.</p></div>
+    </div>
+    <h2 class="section-title">Applications</h2>
+    <div class="grid">
+    <div class="card"><div class="card-icon">🏠</div><h3><a href="https://home-assistant.example.com" target="_blank">Home Assistant</a></h3><p>Home automation platform.</p></div>
+    <div class="card"><div class="card-icon">☁️</div><h3><a href="https://nextcloud.example.com" target="_blank">Nextcloud</a></h3><p>Cloud storage and collaboration.</p></div>
+    <div class="card"><div class="card-icon">📄</div><h3><a href="https://docuwiki.example.com" target="_blank">DocuWiki</a></h3><p>Wiki for documentation.</p></div>
+    <div class="card"><div class="card-icon">💬</div><h3><a href="https://matrix.example.com" target="_blank">Matrix Synapse</a></h3><p>Decentralized chat server.</p></div>
+    <div class="card"><div class="card-icon">🧩</div><h3><a href="https://element.example.com" target="_blank">Element Web</a></h3><p>Matrix chat client.</p></div>
+    <div class="card"><div class="card-icon">📹</div><h3><a href="https://jitsi.example.com" target="_blank">Jitsi Meet</a></h3><p>Video conferencing.</p></div>
+    </div>
+    <h2 class="section-title">DevOps &amp; CI/CD</h2>
+    <div class="grid">
+    <div class="card"><div class="card-icon">🦊</div><h3><a href="https://gitlab.example.com" target="_blank">GitLab</a></h3><p>Git repos with CI/CD pipelines.</p></div>
+    <div class="card"><div class="card-icon">🔧</div><h3><a href="https://jenkins.example.com" target="_blank">Jenkins</a></h3><p>CI/CD automation server.</p></div>
+    <div class="card"><div class="card-icon">🐋</div><h3><a href="https://harbor.example.com" target="_blank">Harbor</a></h3><p>Container image registry.</p></div>
+    <div class="card"><div class="card-icon">📦</div><h3><a href="https://registry.example.com" target="_blank">Docker Registry</a></h3><p>Private Docker registry.</p></div>
+    <div class="card"><div class="card-icon">📦</div><h3><a href="https://nexus.example.com" target="_blank">Nexus</a></h3><p>Artifact repository (Maven, PyPI, npm).</p></div>
+    </div>
+    <h2 class="section-title">Storage</h2>
+    <div class="grid">
+    <div class="card"><div class="card-icon">📁</div><h3><a href="https://minio.example.com" target="_blank">MinIO</a></h3><p>S3-compatible object storage.</p></div>
+    <div class="card"><div class="card-icon">🖥️</div><h3><a href="https://console.minio.example.com" target="_blank">MinIO Console</a></h3><p>Web UI for MinIO.</p></div>
+    <div class="card"><div class="card-icon">💾</div><h3><a href="https://osiris.example.com" target="_blank">Osiris</a></h3><p>Storage management interface.</p></div>
+    </div>
+    <h2 class="section-title">Messaging</h2>
+    <div class="grid">
+    <div class="card"><div class="card-icon">🐰</div><h3><a href="https://rabbitmq.example.com" target="_blank">RabbitMQ</a></h3><p>Message broker and queue.</p></div>
+    </div>
+    </div>
+    <div class="footer">SecureIT Zone Homelab &bull; Kubernetes &bull; Proxmox &bull; MikroTik</div>
+    </body>
+    </html>
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: portal
+  namespace: portal
+  labels:
+    app: portal
+    app.kubernetes.io/name: portal
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: portal
+  template:
+    metadata:
+      labels:
+        app: portal
+        app.kubernetes.io/name: portal
+    spec:
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: nginx
+        # Пин, а не плавающий nginx:alpine — воспроизводимость и Trivy.
+        # Тот же тег, что в harbor-registry-proxy.yaml.
+        image: nginx:1.27-alpine
+        ports:
+        - containerPort: 80
+          name: http
+        # Kyverno (Audit) требует явный privileged:false и limits.cpu.
+        # capabilities не трогаем: стандартный nginx:alpine стартует мастером
+        # от root и делает chown/setuid своим каталогам — с drop:ALL падает
+        # "chown(/var/cache/nginx/client_temp, 101) failed: Operation not permitted".
+        securityContext:
+          privileged: false
+          allowPrivilegeEscalation: false
+        resources:
+          requests:
+            cpu: 20m
+            memory: 32Mi
+          limits:
+            cpu: 200m
+            memory: 128Mi
+        readinessProbe:
+          httpGet:
+            path: /
+            port: http
+          initialDelaySeconds: 3
+          periodSeconds: 10
+        livenessProbe:
+          httpGet:
+            path: /
+            port: http
+          initialDelaySeconds: 10
+          periodSeconds: 20
+        volumeMounts:
+        - name: html
+          mountPath: /usr/share/nginx/html
+      volumes:
+      - name: html
+        configMap:
+          name: portal-html
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: portal
+  namespace: portal
+spec:
+  selector:
+    app: portal
+  ports:
+  - port: 80
+    targetPort: 80
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: portal
+  namespace: portal
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    traefik.ingress.kubernetes.io/router.entrypoints: websecure
+    # То же, что проставил бы sweep в 13-access-control.yml; для LAN
+    # auth-proxy пропускает без пароля.
+    traefik.ingress.kubernetes.io/router.middlewares: traefik-basic-auth@kubernetescrd
+spec:
+  ingressClassName: traefik
+  rules:
+  - host: portal.example.com
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: portal
+            port:
+              number: 80
+  tls:
+  - hosts:
+    - portal.example.com
+    secretName: portal-tls

@@ -1,0 +1,58 @@
+---
+# =============================================================================
+# Step 14: local-k8s-ai-agent
+#
+# FastAPI UI + API (cluster-aware assistant) backed by a local Ollama runtime
+# with the `mistral` model. Chart state lives in the upstream repo; the
+# manifests here are the Terraform/Ansible-owned source of truth for this
+# cluster (namespace, PVC, Ollama, read-only RBAC, API, Ingress).
+#
+# Access: https://{{ ai_agent_host }} — LAN/VPN privileged, basic auth outside.
+# =============================================================================
+
+- name: "AI agent | Load vars"
+  ansible.builtin.include_vars: ai_agent.yml
+  tags: [ai_agent]
+
+- name: "AI agent | Apply manifests"
+  kubernetes.core.k8s:
+    state: present
+    template: ai-agent.yaml.j2
+    kubeconfig: "{{ kubeconfig_path }}"
+    apply: true
+  when: ai_agent_enabled | bool
+  tags: [ai_agent]
+
+- name: "AI agent | Wait for Ollama rollout"
+  kubernetes.core.k8s_info:
+    api_version: apps/v1
+    kind: Deployment
+    namespace: "{{ ai_agent_namespace }}"
+    name: ollama
+    kubeconfig: "{{ kubeconfig_path }}"
+  register: ai_agent_ollama
+  until:
+    - ai_agent_ollama.resources | length > 0
+    - ai_agent_ollama.resources[0].status.readyReplicas | default(0) == 1
+  retries: 60
+  delay: 15
+  when:
+    - ai_agent_enabled | bool
+    - not (ai_agent_ollama_external | default(false) | bool)
+  tags: [ai_agent]
+
+- name: "AI agent | Wait for API rollout"
+  kubernetes.core.k8s_info:
+    api_version: apps/v1
+    kind: Deployment
+    namespace: "{{ ai_agent_namespace }}"
+    name: ai-devops-api
+    kubeconfig: "{{ kubeconfig_path }}"
+  register: ai_agent_api
+  until:
+    - ai_agent_api.resources | length > 0
+    - ai_agent_api.resources[0].status.readyReplicas | default(0) == 1
+  retries: 40
+  delay: 10
+  when: ai_agent_enabled | bool
+  tags: [ai_agent]

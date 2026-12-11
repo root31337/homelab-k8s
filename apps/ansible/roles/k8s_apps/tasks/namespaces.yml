@@ -1,0 +1,14 @@
+---
+# =============================================================================
+# Ensure all required namespaces exist
+# =============================================================================
+- name: Ensure all required namespaces are present
+  kubernetes.core.k8s:
+    name: "{{ item }}"
+    api_version: v1
+    kind: Namespace
+    state: present
+    kubeconfig: "{{ kubeconfig_path }}"
+  loop: "{{ required_namespaces }}"
+  loop_control:
+    label: "{{ item }}"

@@ -1,0 +1,124 @@
+---
+# =============================================================================
+# k8s_apps default variables
+# =============================================================================
+
+# Domain suffix for all app Ingresses (each app gets <name>.{{ domain }})
+domain: "example.com"
+
+# Storage class for persistent volumes
+storage_class: "longhorn"
+
+# Default admin credentials (override via vault or --extra-vars)
+admin_user: "admin"
+admin_password: "CHANGE_ME"
+
+# cert-manager (self-signed CA chain)
+cert_manager_enabled: true
+
+# MetalLB load balancer IP range
+metallb_ip_range: "10.0.0.200-10.0.0.249"
+
+# Kubeconfig path for localhost Ansible execution
+# Matches where setup-cluster.sh exports the admin.conf
+kubeconfig_path: "~/.kube/homelab_config"
+
+# First master node to fetch kubeconfig from (used in inventory-based fetch)
+first_master: "{{ groups['k8s_master'] | first | default('') }}"
+
+# Node selector for storage workloads (longhorn nodes).
+# Лейбл роли ставится с ПУСТЫМ значением — это конвенция Kubernetes
+# (node-role.kubernetes.io/<role>=). nodeSelector сравнивает значение точно,
+# поэтому "true" не совпало бы ни с одной нодой. См. tasks/00-node-labels.yml.
+storage_node_selector:
+  node-role.kubernetes.io/storage: ""
+
+# Tolerations для DaemonSet'ов, которые обязаны работать и на storage-нодах
+# после их тейна node.longhorn.io/role=storage:NoSchedule.
+storage_node_tolerations:
+  - key: node.longhorn.io/role
+    operator: Equal
+    value: storage
+    effect: NoSchedule
+
+# =============================================================================
+# App enable/disable flags
+# Override via --extra-vars "grafana_enabled=true loki_enabled=true"
+# or via group_vars
+# =============================================================================
+
+# Databases (always installed first)
+databases_enabled: true
+
+# Monitoring stack
+grafana_enabled: true
+loki_enabled: true
+# Fluent Bit ships all container logs to OpenSearch (in addition to Loki).
+fluent_bit_enabled: true
+prometheus_enabled: true
+uptime_kuma_enabled: true
+victoria_metrics_enabled: true
+otel_collector_enabled: true
+pve_exporter_enabled: true
+
+# GitOps & CICD
+argocd_enabled: true
+argo_workflows_enabled: true
+awx_enabled: false
+gitlab_enabled: true
+gitlab_runner_enabled: true
+jenkins_enabled: true
+
+# Storage & registries
+minio_enabled: true
+nexus_enabled: true
+harbor_enabled: true
+docker_registry_enabled: true
+
+# Security
+vault_enabled: true
+# Where init credentials are persisted. MUST NOT be /tmp — survives reboots and
+# is the only copy of the unseal key (Vault uses Shamir 1/1, no auto-unseal).
+vault_credentials_file: "{{ playbook_dir }}/../../apps/vault-credentials.txt"
+keycloak_enabled: true
+kyverno_enabled: true
+sealed_secrets_enabled: true
+greenbone_enabled: false  # Greenbone CE — НЕ развёрнут (нет workload/helm, битые IngressRoute на несуществующий svc). Приоритет — Trivy Operator + Kyverno. Включить только при явном решении (нужны 3 PVC 10/15/20 GiB, kyverno-exclude).
+openvas_enabled: false  # DEPRECATED: dead 2019 image (mikesplain/openvas). Use Trivy Operator instead.
+trivy_operator_enabled: true  # Aqua Trivy Operator — Kubernetes-native CVE/vuln scanning (replaces OpenVAS)
+
+# Streaming & messaging
+kafka_enabled: true
+redpanda_enabled: true
+akhq_enabled: true
+rabbitmq_enabled: true
+
+# End-user apps
+nextcloud_enabled: true
+matrix_enabled: true
+element_enabled: true
+jitsi_enabled: true
+home_assistant_enabled: true
+docuwiki_enabled: true
+dashboard_enabled: true
+# Headlamp — Kubernetes web UI. The portal card existed since the beginning,
+# but the app was never deployed, so the card led nowhere.
+headlamp_enabled: true
+
+# Other
+semaphore_enabled: true
+n8n_enabled: true
+karma_enabled: true
+opensearch_enabled: true
+cert_exporter_enabled: true
+# Portal — статический лендинг со ссылками на сервисы (k8s-manifests/portal.yaml).
+# До правки 2 дек 2026 манифест существовал, но ни одним плейбуком не применялся.
+portal_enabled: true
+
+# --- Access control (ingress basic auth / LAN allowlist) ---------------------
+access_control_enabled: true
+# Traefik Middleware in ns traefik -> auth-proxy forwardAuth
+access_control_middleware: "traefik-basic-auth@kubernetescrd"
+
+# --- local-k8s-ai-agent ------------------------------------------------------
+ai_agent_enabled: true

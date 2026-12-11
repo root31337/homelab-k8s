@@ -1,0 +1,21 @@
+---
+# EXAMPLE of the auto-generated shared variables file.
+#
+# The real file is `group_vars/all/zz_generated.yml`, produced by
+# `infra/generate_inventory.sh` from `terraform output -json` and therefore
+# derived from the single source of truth: `prod.tfvars` (gitignored).
+#
+# Do NOT commit the real zz_generated.yml. Commit only this .example.
+#
+# domain: "example.com"
+# dns_servers: "8.8.8.8 1.1.1.1"
+# kubeconfig_path: "~/.kube/homelab_config"
+# first_master_ip: "10.0.0.122"
+# metallb_ip_range: "10.0.0.200-10.0.0.249"
+# ip_address_start: "10.0.0"
+# load_balancer_ip: 200
+# k8s_pod_network_cidr: "10.244.0.0/16"
+# k8s_version: "1.36"
+# cilium_version: "v1.19.5"
+# metallb_version: "v0.16.1"
+# cert_manager_email: "admin@example.com"

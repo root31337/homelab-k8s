@@ -1,0 +1,133 @@
+---
+# nginx proxy that rewrites containerd mirror URLs to Harbor proxy cache paths
+# containerd sends: /v2/<image>/...  (auto-prepended /v2/)
+# Harbor expects:   /v2/<project>/<image>/...
+# nginx rewrites:   /v2/(.*) → /v2/<project>/$1
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: registry-proxy-nginx
+  namespace: harbor
+data:
+  nginx.conf: |
+    events {
+      worker_connections 1024;
+    }
+
+    http {
+      # ── Docker Hub proxy ──
+      server {
+        listen 5001;
+
+        location /v2/ {
+          rewrite ^/v2/(.*) /v2/docker-hub/$1 break;
+          proxy_pass http://harbor-core;
+          proxy_set_header Authorization "Basic cm9ib3QkcHJveHktY2FjaGU6akZiT2pIMGJXVWROd0U2UmhPZGtucVZGd0dSczE1WkI=";
+          proxy_set_header X-Real-IP $remote_addr;
+        }
+      }
+
+      # ── GitHub Container Registry proxy ──
+      server {
+        listen 5002;
+
+        location /v2/ {
+          rewrite ^/v2/(.*) /v2/ghcr/$1 break;
+          proxy_pass http://harbor-core;
+          proxy_set_header Authorization "Basic cm9ib3QkcHJveHktY2FjaGU6akZiT2pIMGJXVWROd0U2UmhPZGtucVZGd0dSczE1WkI=";
+          proxy_set_header X-Real-IP $remote_addr;
+        }
+      }
+
+      # ── Quay.io proxy ──
+      server {
+        listen 5003;
+
+        location /v2/ {
+          rewrite ^/v2/(.*) /v2/quay/$1 break;
+          proxy_pass http://harbor-core;
+          proxy_set_header Authorization "Basic cm9ib3QkcHJveHktY2FjaGU6akZiT2pIMGJXVWROd0U2UmhPZGtucVZGd0dSczE1WkI=";
+          proxy_set_header X-Real-IP $remote_addr;
+        }
+      }
+
+      # ── registry.k8s.io proxy ──
+      server {
+        listen 5004;
+
+        location /v2/ {
+          rewrite ^/v2/(.*) /v2/k8s-registry/$1 break;
+          proxy_pass http://harbor-core;
+          proxy_set_header Authorization "Basic cm9ib3QkcHJveHktY2FjaGU6akZiT2pIMGJXVWROd0U2UmhPZGtucVZGd0dSczE1WkI=";
+          proxy_set_header X-Real-IP $remote_addr;
+        }
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: registry-proxy
+  namespace: harbor
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: registry-proxy
+  template:
+    metadata:
+      labels:
+        app: registry-proxy
+    spec:
+      containers:
+      - name: nginx
+        image: nginx:1.27-alpine
+        ports:
+        - containerPort: 5001
+          name: docker-hub
+        - containerPort: 5002
+          name: ghcr
+        - containerPort: 5003
+          name: quay
+        - containerPort: 5004
+          name: k8s-registry
+        volumeMounts:
+        - name: nginx-config
+          mountPath: /etc/nginx/nginx.conf
+          subPath: nginx.conf
+          readOnly: true
+        resources:
+          requests:
+            cpu: 50m
+            memory: 64Mi
+          limits:
+            cpu: 200m
+            memory: 128Mi
+      volumes:
+      - name: nginx-config
+        configMap:
+          name: registry-proxy-nginx
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: registry-proxy
+  namespace: harbor
+spec:
+  type: LoadBalancer
+  loadBalancerIP: 10.0.0.161
+  selector:
+    app: registry-proxy
+  ports:
+  - name: docker-hub
+    port: 5001
+    targetPort: 5001
+  - name: ghcr
+    port: 5002
+    targetPort: 5002
+  - name: quay
+    port: 5003
+    targetPort: 5003
+  - name: k8s-registry
+    port: 5004
+    targetPort: 5004

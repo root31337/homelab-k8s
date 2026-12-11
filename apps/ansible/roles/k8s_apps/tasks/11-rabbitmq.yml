@@ -1,0 +1,112 @@
+---
+# =============================================================================
+# Step 11: RabbitMQ — Message Broker
+#
+# Deploys RabbitMQ via Bitnami Helm chart with:
+#   - Longhorn PVC for persistence
+#   - Traefik ingress with cert-manager TLS
+#   - Management UI enabled
+#   - Prometheus metrics enabled
+# =============================================================================
+
+- name: "Include RabbitMQ vars"
+  ansible.builtin.include_vars: rabbitmq.yml
+  tags: [rabbitmq, streaming]
+
+# ---------------------------------------------------------------------------
+# RabbitMQ — Helm install
+# ---------------------------------------------------------------------------
+- name: "RabbitMQ | Deploy via Helm"
+  kubernetes.core.helm:
+    # Helm 4 server-side apply: resources were previously modified
+    # out-of-band by kubectl patch (legacy install.sh), so the field managers
+    # conflict on upgrade. Helm owns these releases; take ownership.
+    force_conflicts: true
+    name: "{{ rabbitmq_release_name }}"
+    chart_ref: "{{ rabbitmq_chart_name }}"
+    chart_version: "{{ rabbitmq_chart_version | default(omit) }}"
+    release_namespace: "{{ rabbitmq_namespace }}"
+    create_namespace: true
+    wait: true
+    timeout: "{{ rabbitmq_helm_timeout }}"
+    values:
+      global:
+        security:
+          allowInsecureImages: "{{ rabbitmq_allow_insecure_images }}"
+
+      image:
+        registry: "{{ rabbitmq_image_registry }}"
+        repository: "{{ rabbitmq_image_repository }}"
+        tag: "{{ rabbitmq_image_tag }}"
+
+      # Аутентификация
+      auth:
+        username: "{{ rabbitmq_auth_username }}"
+        password: "{{ rabbitmq_auth_password }}"
+        erlangCookie: "{{ rabbitmq_erlang_cookie }}"
+        # Bitnami only re-applies the password to the *existing* `admin` user
+        # when this is on. Without it, a rotation updates the Secret but leaves
+        # the in-DB user on the old password, so the readiness probe (curl
+        # /api/health with the new secret) fails and the STS hangs at 0/1.
+        updatePassword: true
+
+      # Плагины
+      extraPlugins: "{{ rabbitmq_plugins }},{{ rabbitmq_extra_plugins }}"
+
+      # Ресурсы
+      resources:
+        requests:
+          cpu: "{{ rabbitmq_requests_cpu }}"
+          memory: "{{ rabbitmq_requests_memory }}"
+        limits:
+          cpu: "{{ rabbitmq_limits_cpu }}"
+          memory: "{{ rabbitmq_limits_memory }}"
+
+      # Персистентность
+      persistence:
+        enabled: true
+        storageClass: "{{ rabbitmq_storage_class }}"
+        size: "{{ rabbitmq_pvc_size }}"
+
+      # Метрики Prometheus
+      metrics:
+        enabled: true
+        prometheus:
+          enabled: true
+
+      # Ingress для Management UI
+      ingress:
+        enabled: true
+        ingressClassName: "traefik"
+        annotations:
+          cert-manager.io/cluster-issuer: "letsencrypt-prod"
+        hostname: "{{ rabbitmq_host }}"
+        path: /
+        pathType: Prefix
+        tls: true
+        selfSigned: false
+        extraTls:
+          - hosts:
+              - "{{ rabbitmq_host }}"
+            secretName: "{{ rabbitmq_tls_secret }}"
+      ingressTls: true
+
+      # Сервис — открываем порты AMQP + Management
+      service:
+        type: ClusterIP
+        ports:
+          amqp: 5672
+          amqpTls: 5671
+          manager: 15672
+          mqtt: 1883
+          mqttTls: 8883
+          stomp: 61613
+          stompTls: 61614
+          prometheus: 15692
+
+      # RabbitMQ — приложение: должно жить на worker-нодах.
+      # Storage-ноды тейнятся node.longhorn.io/role=storage:NoSchedule
+      # (см. tasks/00-node-labels.yml), поэтому tolerations здесь НЕ нужны:
+      # с ними поды смогли бы сесть на storage.
+  when: rabbitmq_enabled | default(false) | bool
+  tags: [rabbitmq, streaming]

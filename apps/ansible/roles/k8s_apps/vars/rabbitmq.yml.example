@@ -1,0 +1,32 @@
+---
+# rabbitmq.yml.example — schema of the vault-encrypted rabbitmq.yml
+#
+# The REAL rabbitmq.yml is ansible-vault encrypted (AES256) and kept ONLY in the
+# local-only (gitignored) copy of this repo. It is
+# NOT published here. To deploy, create rabbitmq.yml from this schema, encrypt it,
+# and pass --vault-password-file at runtime.
+#
+# Values below are illustrative placeholders — never commit real credentials.
+#
+rabbitmq_allow_insecure_images: ""
+rabbitmq_auth_password: "CHANGE_ME"
+rabbitmq_auth_username: ""
+rabbitmq_chart_name: ""
+rabbitmq_chart_version: ""
+rabbitmq_erlang_cookie: "CHANGE_ME"
+rabbitmq_extra_plugins: ""
+rabbitmq_helm_timeout: ""
+rabbitmq_host: ""
+rabbitmq_image_registry: ""
+rabbitmq_image_repository: ""
+rabbitmq_image_tag: ""
+rabbitmq_limits_cpu: ""
+rabbitmq_limits_memory: ""
+rabbitmq_namespace: ""
+rabbitmq_plugins: ""
+rabbitmq_pvc_size: ""
+rabbitmq_release_name: ""
+rabbitmq_requests_cpu: ""
+rabbitmq_requests_memory: ""
+rabbitmq_storage_class: ""
+rabbitmq_tls_secret: ""

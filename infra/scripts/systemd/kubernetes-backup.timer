@@ -1,0 +1,12 @@
+[Unit]
+Description=Daily Kubernetes master backup timer
+Documentation=https://github.com/your-org/homelab-k8s
+
+[Timer]
+# Run daily at 03:00
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=1800
+
+[Install]
+WantedBy=timers.target

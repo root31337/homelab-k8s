@@ -1,0 +1,434 @@
+---
+# =============================================================================
+# Step 7: Streaming & Messaging
+#
+# Apache Kafka (KRaft mode, no Zookeeper) — raw k8s manifests (Service +
+# ConfigMap + StatefulSet).  Redpanda Console — Helm chart web UI.
+#
+# Ported from:
+#   install_kafka()   — apps/install.sh lines 2126-2260
+#   install_redpanda() — apps/install.sh lines 2262-2277
+# =============================================================================
+
+- name: Include streaming vars
+  ansible.builtin.include_vars: streaming.yml
+
+# ---------------------------------------------------------------------------
+# Apache Kafka — Service  (CLIENT + CONTROLLER ports)
+# ---------------------------------------------------------------------------
+- name: "Kafka | Create Service"
+  kubernetes.core.k8s:
+    state: present
+    namespace: "{{ kafka_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: kafka
+        labels:
+          app: kafka
+      spec:
+        ports:
+          - name: kafka
+            port: "{{ kafka_port }}"
+            targetPort: "{{ kafka_port }}"
+            protocol: TCP
+          - name: controller
+            port: "{{ kafka_controller_port }}"
+            targetPort: "{{ kafka_controller_port }}"
+            protocol: TCP
+        selector:
+          app: kafka
+  when: kafka_enabled | default(false) | bool
+
+# ---------------------------------------------------------------------------
+# Apache Kafka — ConfigMap (KRaft server.properties)
+# ---------------------------------------------------------------------------
+- name: "Kafka | Create ConfigMap"
+  kubernetes.core.k8s:
+    state: present
+    namespace: "{{ kafka_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: kafka-config
+        labels:
+          app: kafka
+      data:
+        server.properties: |
+          process.roles=broker,controller
+          node.id=1
+          controller.quorum.voters=1@localhost:9093
+          listeners=PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+          advertised.listeners=PLAINTEXT://kafka.kafka.svc.cluster.local:9092,CONTROLLER://localhost:9093
+          controller.listener.names=CONTROLLER
+          listener.security.protocol.map=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,SSL:SSL,SASL_PLAINTEXT:SASL_PLAINTEXT,SASL_SSL:SASL_SSL
+          num.network.threads=3
+          num.io.threads=8
+          socket.send.buffer.bytes=102400
+          socket.receive.buffer.bytes=102400
+          socket.request.max.bytes=104857600
+          num.partitions=3
+          num.recovery.threads.per.data.dir=1
+          offsets.topic.replication.factor=1
+          transaction.state.log.replication.factor=1
+          transaction.state.log.min.isr=1
+          log.retention.hours=168
+          log.segment.bytes=1073741824
+          log.retention.check.interval.ms=300000
+          log.dirs=/var/lib/kafka/data
+  when: kafka_enabled | default(false) | bool
+
+# ---------------------------------------------------------------------------
+# Apache Kafka — StatefulSet (1 replica, longhorn PVC, KRaft)
+# ---------------------------------------------------------------------------
+- name: "Kafka | Create StatefulSet"
+  kubernetes.core.k8s:
+    state: present
+    namespace: "{{ kafka_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      apiVersion: apps/v1
+      kind: StatefulSet
+      metadata:
+        name: kafka
+        labels:
+          app: kafka
+      spec:
+        replicas: "{{ kafka_replicas }}"
+        serviceName: kafka
+        selector:
+          matchLabels:
+            app: kafka
+        template:
+          metadata:
+            labels:
+              app: kafka
+          spec:
+            securityContext:
+              fsGroup: 1000
+              runAsUser: 1000
+              runAsGroup: 1000
+            initContainers:
+              - name: fix-permissions
+                image: busybox:latest
+                command:
+                  - sh
+                  - -c
+                  - |
+                    rm -rf /var/lib/kafka/data/lost+found &&
+                    chown -R 1000:1000 /var/lib/kafka/data
+                volumeMounts:
+                  - name: data
+                    mountPath: /var/lib/kafka/data
+                securityContext:
+                  runAsUser: 0
+            containers:
+              - name: kafka
+                image: "{{ kafka_image }}:{{ kafka_version }}"
+                imagePullPolicy: IfNotPresent
+                ports:
+                  - containerPort: "{{ kafka_port }}"
+                    name: kafka
+                  - containerPort: "{{ kafka_controller_port }}"
+                    name: controller
+                env:
+                  - name: CLUSTER_ID
+                    value: "{{ kafka_cluster_id }}"
+                  - name: KAFKA_PROCESS_ROLES
+                    value: "broker,controller"
+                resources:
+                  requests:
+                    cpu: "{{ kafka_requests_cpu }}"
+                    memory: "{{ kafka_requests_memory }}"
+                  limits:
+                    cpu: "{{ kafka_limits_cpu }}"
+                    memory: "{{ kafka_limits_memory }}"
+                volumeMounts:
+                  - name: config
+                    mountPath: /mnt/shared/config
+                  - name: data
+                    mountPath: /var/lib/kafka/data
+            volumes:
+              - name: config
+                configMap:
+                  name: kafka-config
+        volumeClaimTemplates:
+          - metadata:
+              name: data
+            spec:
+              accessModes:
+                - ReadWriteOnce
+              storageClassName: "{{ kafka_storage_class }}"
+              resources:
+                requests:
+                  storage: "{{ kafka_storage_size }}"
+  when: kafka_enabled | default(false) | bool
+
+# ---------------------------------------------------------------------------
+# Kafka post-install — create the "redpanda" topic (best effort)
+# ---------------------------------------------------------------------------
+- name: "Kafka | Wait for kafka-0 pod to be ready"
+  kubernetes.core.k8s_info:
+    kind: Pod
+    namespace: "{{ kafka_namespace }}"
+    name: kafka-0
+    kubeconfig: "{{ kubeconfig_path }}"
+  register: _kafka_pod
+  retries: 30
+  delay: 10
+  until: >
+    _kafka_pod.resources | length > 0
+    and _kafka_pod.resources[0].status.phase is defined
+    and _kafka_pod.resources[0].status.phase == "Running"
+  when: kafka_enabled | default(false) | bool
+
+- name: "Kafka | Create redpanda topic"
+  kubernetes.core.k8s_exec:
+    namespace: "{{ kafka_namespace }}"
+    pod: kafka-0
+    command: |
+      /opt/kafka/bin/kafka-topics.sh
+      --create
+      --topic redpanda
+      --bootstrap-server localhost:9092
+      --partitions 3
+      --replication-factor 1
+  register: _topic_result
+  failed_when: false
+  changed_when: "'Created topic' in (_topic_result.stdout | default(''))"
+  when:
+    - kafka_enabled | default(false) | bool
+    - _kafka_pod.resources | length > 0
+    - _kafka_pod.resources[0].status.phase == "Running"
+
+# ---------------------------------------------------------------------------
+# Redpanda Console — Kafka Web UI (Helm chart)
+# ---------------------------------------------------------------------------
+- name: "Redpanda Console | Install Helm chart"
+  kubernetes.core.helm:
+    # Helm 4 server-side apply: resources were previously modified
+    # out-of-band by kubectl patch (legacy install.sh), so the field managers
+    # conflict on upgrade. Helm owns these releases; take ownership.
+    force_conflicts: true
+    name: "{{ redpanda_release_name }}"
+    chart_ref: "{{ redpanda_chart }}"
+    chart_version: "{{ redpanda_chart_version | default(omit) }}"
+    release_namespace: "{{ redpanda_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+    wait: true
+    timeout: "{{ redpanda_helm_timeout }}"
+    values:
+      ingress:
+        enabled: true
+        className: "traefik"
+        annotations:
+          cert-manager.io/cluster-issuer: "letsencrypt-prod"
+        hosts:
+          - host: "{{ redpanda_host }}"
+            paths:
+              - path: /
+                pathType: Prefix
+        tls:
+          - hosts:
+              - "{{ redpanda_host }}"
+            secretName: "{{ redpanda_tls_secret }}"
+      # Mirror redpandadata/console through Harbor: docker.redpanda.com rate
+      # limits this network (TOOMANYREQUESTS on pull), so pointing the chart at
+      # upstream is fragile for recreates and trivy image pulls. Image mirrored
+      # once (2026-12-10) to harbor.example.com/library/redpandadata-console:v3.9.0.
+      image:
+        registry: "{{ redpanda_image_registry }}"
+        repository: "{{ redpanda_image_repository }}"
+        tag: "{{ redpanda_image_tag }}"
+      config:
+        kafka:
+          brokers: ["{{ redpanda_kafka_broker }}"]
+  when: redpanda_enabled | default(false) | bool
+
+# ---------------------------------------------------------------------------
+# AKHQ — Kafka Web UI (raw k8s manifests)
+# ---------------------------------------------------------------------------
+- name: "AKHQ | Create ConfigMap"
+  kubernetes.core.k8s:
+    state: present
+    namespace: "{{ akhq_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: akhq-config
+        labels:
+          app: akhq
+      data:
+        application.yml: |
+          akhq:
+            server:
+              base-path: /
+            connections:
+              kafka-cluster:
+                properties:
+                  bootstrap.servers: "kafka.{{ kafka_namespace }}.svc.cluster.local:{{ kafka_port }}"
+            security:
+              default-group: admin
+  when: akhq_enabled | default(false) | bool
+
+- name: "AKHQ | Create Service"
+  kubernetes.core.k8s:
+    state: present
+    namespace: "{{ akhq_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: akhq
+        labels:
+          app: akhq
+      spec:
+        ports:
+          - name: http
+            port: "{{ akhq_port }}"
+            targetPort: "{{ akhq_port }}"
+            protocol: TCP
+        selector:
+          app: akhq
+  when: akhq_enabled | default(false) | bool
+
+- name: "AKHQ | Check whether Harbor is available for image pulls"
+  kubernetes.core.k8s_info:
+    api_version: v1
+    kind: Secret
+    namespace: harbor
+    name: harbor-core
+    kubeconfig: "{{ kubeconfig_path }}"
+  register: _akhq_harbor_check
+  failed_when: false
+  when:
+    - akhq_enabled | default(false) | bool
+    - akhq_use_harbor_image | default(true) | bool
+
+- name: "AKHQ | Select image source"
+  ansible.builtin.set_fact:
+    _akhq_use_harbor: "{{ (akhq_use_harbor_image | default(true) | bool) and ((_akhq_harbor_check.resources | default([])) | length > 0) }}"
+  when: akhq_enabled | default(false) | bool
+
+- name: "AKHQ | Compute image"
+  ansible.builtin.set_fact:
+    _akhq_image: "{{ (akhq_image if _akhq_use_harbor | bool else akhq_fallback_image) ~ ':' ~ akhq_version }}"
+  when: akhq_enabled | default(false) | bool
+
+- name: "AKHQ | Create Harbor image pull secret"
+  kubernetes.core.k8s:
+    state: present
+    namespace: "{{ akhq_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: "{{ akhq_image_pull_secret }}"
+        namespace: "{{ akhq_namespace }}"
+      type: kubernetes.io/dockerconfigjson
+      data:
+        .dockerconfigjson: "{{ _akhq_dockerconfig | b64encode }}"
+  vars:
+    _akhq_harbor_password: "{{ _akhq_harbor_check.resources[0].data.HARBOR_ADMIN_PASSWORD | b64decode }}"
+    _akhq_dockerconfig: >-
+      {{
+        {
+          'auths': {
+            'harbor.example.com': {
+              'username': 'admin',
+              'password': _akhq_harbor_password,
+              'auth': (('admin:' ~ _akhq_harbor_password) | b64encode)
+            }
+          }
+        } | to_json
+      }}
+  when:
+    - akhq_enabled | default(false) | bool
+    - _akhq_use_harbor | bool
+
+- name: "AKHQ | Create Deployment"
+  kubernetes.core.k8s:
+    state: present
+    namespace: "{{ akhq_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: akhq
+        labels:
+          app: akhq
+      spec:
+        replicas: 1
+        selector:
+          matchLabels:
+            app: akhq
+        template:
+          metadata:
+            labels:
+              app: akhq
+          spec:
+            imagePullSecrets: "{{ [{'name': akhq_image_pull_secret}] if _akhq_use_harbor | default(false) | bool else [] }}"
+            containers:
+              - name: akhq
+                image: "{{ _akhq_image }}"
+                imagePullPolicy: IfNotPresent
+                ports:
+                  - containerPort: "{{ akhq_port }}"
+                    name: http
+                resources:
+                  requests:
+                    cpu: "{{ akhq_requests_cpu }}"
+                    memory: "{{ akhq_requests_memory }}"
+                  limits:
+                    cpu: "{{ akhq_limits_cpu }}"
+                    memory: "{{ akhq_limits_memory }}"
+                volumeMounts:
+                  - name: config
+                    mountPath: /app/application.yml
+                    subPath: application.yml
+            volumes:
+              - name: config
+                configMap:
+                  name: akhq-config
+  when: akhq_enabled | default(false) | bool
+
+- name: "AKHQ | Create Ingress"
+  kubernetes.core.k8s:
+    state: present
+    namespace: "{{ akhq_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      apiVersion: networking.k8s.io/v1
+      kind: Ingress
+      metadata:
+        name: akhq
+        annotations:
+          cert-manager.io/cluster-issuer: "letsencrypt-prod"
+      spec:
+        ingressClassName: "traefik"
+        rules:
+          - host: "{{ akhq_host }}"
+            http:
+              paths:
+                - path: /
+                  pathType: Prefix
+                  backend:
+                    service:
+                      name: akhq
+                      port:
+                        number: "{{ akhq_port }}"
+        tls:
+          - hosts:
+              - "{{ akhq_host }}"
+            secretName: "{{ akhq_tls_secret }}"
+  when: akhq_enabled | default(false) | bool

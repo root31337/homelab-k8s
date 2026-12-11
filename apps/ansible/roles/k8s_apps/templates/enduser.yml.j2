@@ -1,0 +1,737 @@
+---
+# =============================================================================
+# enduser.yml — Variables for end-user applications
+# =============================================================================
+
+# ---------------------------------------------------------------------------
+# Home Assistant
+# ---------------------------------------------------------------------------
+home_assistant_namespace: home-assistant
+home_assistant_release_name: home-assistant
+home_assistant_chart: home-assistant/home-assistant
+home_assistant_helm_timeout: 10m
+home_assistant_controller_type: StatefulSet
+home_assistant_image:
+  repository: ghcr.io/home-assistant/home-assistant
+  tag: stable
+  pullPolicy: IfNotPresent
+home_assistant_persistence:
+  enabled: true
+  storageClass: {{ storage_class }}
+  size: 10Gi
+  accessMode: ReadWriteOnce
+home_assistant_env:
+  - name: TZ
+    value: Europe/Moscow
+home_assistant_resources:
+  requests:
+    cpu: 500m
+    memory: 1Gi
+  limits:
+    memory: 2Gi
+home_assistant_pod_security_context:
+  fsGroup: 1000
+home_assistant_ingress:
+  enabled: true
+  ingressClassName: traefik
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    traefik.ingress.kubernetes.io/router.entrypoints: websecure
+  hosts:
+    # NOTE: host must be `home-assistant.<domain>`, not `ha.<domain>`: that is the
+    # name in DNS/hosts and on the portal. The old `ha.` ingress answered 400
+    # because HA rejects a host/proxy combination it was not configured for.
+    - host: home-assistant.{{ domain }}
+      paths:
+        - path: /
+          pathType: Prefix
+  tls:
+    - secretName: home-assistant-tls
+      hosts:
+        - home-assistant.{{ domain }}
+
+# HA 2026.x reads the HTTP/reverse-proxy settings from .storage/http, not from
+# configuration.yaml: after the one-time YAML migration the `http:` block is
+# ignored and only raises a repair issue (breaks in 2027.2). So the chart's
+# template intentionally has no `http:` block — the trusted proxies are written
+# to the store by the "ensure reverse-proxy config in .storage/http" task below.
+home_assistant_configuration:
+  enabled: true
+  forceInit: false
+  trusted_proxies:
+    - 10.0.0.0/8
+    - 172.16.0.0/12
+    - 192.168.0.0/16
+    - 127.0.0.0/8
+  templateConfig: |-
+    # Loads default set of integrations. Do not remove.
+    default_config:
+
+    # Load frontend themes from the themes folder
+    frontend:
+      themes: !include_dir_merge_named themes
+
+    automation: !include automations.yaml
+    script: !include scripts.yaml
+    scene: !include scenes.yaml
+
+# ---------------------------------------------------------------------------
+# Nextcloud
+# ---------------------------------------------------------------------------
+nextcloud_namespace: nextcloud
+nextcloud_release_name: nextcloud
+nextcloud_chart: nextcloud/nextcloud
+nextcloud_helm_timeout: 15m
+nextcloud_helm_values:
+  nextcloud:
+    host: nextcloud.{{ domain }}
+    existingSecret:
+      enabled: false
+    # Пароль админа — из vault (databases.yml). Чарт рендерит его в Secret
+    # `nextcloud`; сама аутентификация живёт в БД (config.php на PVC), поэтому
+    # значение в values должно совпадать с реальным, иначе Secret врёт.
+    username: admin
+    password: "{{ nextcloud_admin_password }}"
+    mail:
+      enabled: false
+    # Без этого config.php получает trusted_domains=[localhost], и любой
+    # запрос через ingress отдаёт 400 "Trusted domain error".
+    trustedDomains:
+      - nextcloud.{{ domain }}
+    phpConfigs:
+      "opcache.ini": |
+        opcache.enable=1
+        opcache.interned_strings_buffer=16
+        opcache.max_accelerated_files=10000
+        opcache.memory_consumption=256
+        opcache.revalidate_freq=1
+  # Чарт читает persistence ТОЛЬКО в корне values. Вложенный в nextcloud.*
+  # ключ молча игнорируется: с 21.10.2026 релиз рендерил emptyDir, PVC
+  # nextcloud-nextcloud был удалён, и данные/конфиг терялись при каждом
+  # рестарте пода (инстанс «отваливался» в мастер установки).
+  persistence:
+    enabled: true
+    storageClass: longhorn-single
+    # 10Gi: на каждом диске Longhorn зарезервировано 10Gi (storageReserved),
+    # и при storageScheduled ~225/242Gi том на 20Gi не планируется
+    # ("precheck new replica failed: insufficient storage"). PVC расширяем
+    # позже (allowVolumeExpansion: true), когда появится место.
+    size: 10Gi
+    accessMode: ReadWriteOnce
+  # Пин образа: иначе helm-upgrade откатит на appVersion чарта (34.0.2).
+  image:
+    tag: 34.0.6-apache
+  internalDatabase:
+    enabled: false
+  externalDatabase:
+    enabled: true
+    type: postgresql
+    host: postgres-cluster-rw.databases.svc.cluster.local
+    database: nextcloud
+    user: admin
+    password: "{{ cnpg_admin_password }}"
+  redis:
+    enabled: true
+    host: redis-master.databases.svc.cluster.local
+    # CPUThrottlingHigh: дефолты Bitnami redis (limits cpu 150m) упирались в
+    # потолок — 18-27% периодов CFS троттлились при среднем потреблении 35m.
+    # Поднимаем только ceiling, requests (и планирование) не меняются.
+    master:
+      resources:
+        requests:
+          cpu: 100m
+          memory: 128Mi
+        limits:
+          cpu: 500m
+          memory: 192Mi
+    replica:
+      resources:
+        requests:
+          cpu: 100m
+          memory: 128Mi
+        limits:
+          cpu: 500m
+          memory: 192Mi
+  ingress:
+    enabled: true
+    ingressClassName: traefik
+    annotations:
+      cert-manager.io/cluster-issuer: letsencrypt-prod
+      traefik.ingress.kubernetes.io/router.entrypoints: websecure
+    tls:
+      - secretName: nextcloud-tls
+        hosts:
+          - nextcloud.{{ domain }}
+  resources:
+    requests:
+      cpu: 500m
+      memory: 1Gi
+    limits:
+      cpu: 1
+      memory: 4Gi
+
+# ---------------------------------------------------------------------------
+# DocuWiki
+# ---------------------------------------------------------------------------
+docuwiki_namespace: docuwiki
+docuwiki_release_name: docuwiki
+docuwiki_chart: area-42/dokuwiki
+docuwiki_helm_timeout: 10m
+docuwiki_helm_values:
+  # Пин образа: 2025-05-14a — пересборка от мая 2025 с php8.4 8:7.1.1.43+dfsg1-1,
+  # у которой 102 CRITICAL в Trivy. Тег ...-b пересобран 26.11.2026 на свежем
+  # Debian (фиксы deb13u1..u5) и остаётся в той же ветке релиза.
+  image:
+    tag: 2025-05-14b
+  podSecurityContext:
+    fsGroup: 33
+  # Kyverno (Audit) требует явный privileged: false и limits.cpu —
+  # без них на каждый рестарт сыпется PolicyViolation. runAsUser/runAsGroup
+  # совпадают с тем, что чарт ставит по умолчанию (uid/gid 33 www-data).
+  securityContext:
+    runAsUser: 33
+    runAsGroup: 33
+    privileged: false
+  persistence:
+    enabled: true
+    storageClass: {{ storage_class }}
+    size: 8Gi
+  ingress:
+    enabled: true
+    className: traefik
+    annotations:
+      cert-manager.io/cluster-issuer: letsencrypt-prod
+      traefik.ingress.kubernetes.io/router.entrypoints: websecure
+    hosts:
+      - host: docuwiki.{{ domain }}
+        paths:
+          - path: /
+            pathType: ImplementationSpecific
+    tls:
+      - secretName: docuwiki-tls
+        hosts:
+          - docuwiki.{{ domain }}
+  resources:
+    requests:
+      cpu: 200m
+      memory: 512Mi
+    limits:
+      cpu: 500m
+      memory: 1Gi
+
+# ---------------------------------------------------------------------------
+# Matrix Synapse
+# ---------------------------------------------------------------------------
+matrix_namespace: matrix
+matrix_synapse_release_name: matrix
+matrix_synapse_chart: ananace-charts/matrix-synapse
+matrix_synapse_helm_timeout: 15m
+matrix_synapse_helm_values:
+  # Server identity (CamelCase for ananace-charts/matrix-synapse)
+  serverName: matrix.{{ domain }}
+  publicServerName: matrix.{{ domain }}
+  config:
+    public_baseurl: https://matrix.{{ domain }}/  # snake_case inside config block
+    log:
+      level: INFO
+  persistence:
+    enabled: true
+    # Bound PVC matrix-matrix-synapse uses longhorn-single and
+    # storageClassName is immutable after binding — keep the bound class.
+    storageClass: longhorn-single
+    size: 20Gi
+  # The PVC is RWO and replicas=1: a RollingUpdate deadlocks on Multi-Attach
+  # (the old pod keeps the volume attached, so the new pod never starts).
+  # Signing key already exists on the PVC. The chart's pre-install hook Job
+  # has hook-delete-policy=hook-succeeded + ttlSecondsAfterFinished=0, so on
+  # upgrade helm treats it as a regular resource, deletes it immediately and
+  # then fails --wait with "Job ... not ready: NotFound". Chart docs say to
+  # disable it after the initial install.
+  signingkey:
+    job:
+      enabled: false
+  synapse:
+    strategy:
+      type: Recreate
+      # Explicit null: the previous rollingUpdate stanza must be removed,
+      # otherwise SSA rejects Recreate ("may not be specified").
+      rollingUpdate: null
+  # Ingress — uses className (not ingressClassName), csHosts for client API,
+  # hosts for federation (empty = auto include serverName), traefikPaths for Traefik CRD
+  ingress:
+    enabled: true
+    className: traefik
+    annotations:
+      cert-manager.io/cluster-issuer: letsencrypt-prod
+      traefik.ingress.kubernetes.io/router.entrypoints: websecure
+    csHosts:
+      - matrix.{{ domain }}
+    hosts: []
+    traefikPaths: true
+    tls:
+      - secretName: matrix-synapse-tls
+        hosts:
+          - matrix.{{ domain }}
+  # External PostgreSQL (disable bundled)
+  postgresql:
+    enabled: false
+  externalPostgresql:
+    host: postgres-cluster-rw.databases.svc.cluster.local
+    port: 5432
+    database: synapse
+    username: admin
+    password: "{{ cnpg_admin_password }}"
+  # External Redis (disable bundled)
+  redis:
+    enabled: false
+  externalRedis:
+    host: redis.databases.svc.cluster.local
+    port: 6379
+  resources:
+    requests:
+      cpu: 500m
+      memory: 1Gi
+    limits:
+      memory: 2Gi
+
+# ---------------------------------------------------------------------------
+# Matrix Element Web
+# ---------------------------------------------------------------------------
+matrix_element_release_name: element-web
+matrix_element_chart: ananace-charts/element-web
+matrix_element_helm_timeout: 10m
+matrix_element_helm_values:
+  ingress:
+    enabled: true
+    className: traefik
+    annotations:
+      cert-manager.io/cluster-issuer: letsencrypt-prod
+      traefik.ingress.kubernetes.io/router.entrypoints: websecure
+    hosts:
+      - element.{{ domain }}
+    tls:
+      - secretName: element-tls
+        hosts:
+          - element.{{ domain }}
+  # ananace-charts/element-web uses flat defaultServer.{url,name}
+  # instead of the upstream config.default_server_config pattern
+  defaultServer:
+    url: https://matrix.{{ domain }}
+    name: matrix.{{ domain }}
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      memory: 256Mi
+
+# ---------------------------------------------------------------------------
+# Jitsi
+# ---------------------------------------------------------------------------
+jitsi_namespace: jitsi
+jitsi_release_name: jitsi
+jitsi_chart: jitsi/jitsi-meet
+jitsi_helm_timeout: 15m
+jitsi_helm_values:
+  publicURL: https://jitsi.{{ domain }}
+  web:
+    ingress:
+      enabled: true
+      ingressClassName: traefik
+      annotations:
+        cert-manager.io/cluster-issuer: letsencrypt-prod
+        traefik.ingress.kubernetes.io/router.entrypoints: websecure
+      hosts:
+        - host: jitsi.{{ domain }}
+          paths:
+            - "/"
+      tls:
+        - secretName: jitsi-tls
+          hosts:
+            - jitsi.{{ domain }}
+    resources:
+      requests:
+        cpu: 200m
+        memory: 512Mi
+  persistence:
+    enabled: true
+    storageClass: {{ storage_class }}
+    size: 5Gi
+  jvb:
+    resources:
+      requests:
+        cpu: 500m
+        memory: 1Gi
+  prosody:
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+  jicofo:
+    resources:
+      requests:
+        cpu: 200m
+        memory: 512Mi
+
+# ---------------------------------------------------------------------------
+# Semaphore — Ansible UI runner
+# ---------------------------------------------------------------------------
+semaphore_namespace: semaphore
+semaphore_release_name: semaphore
+semaphore_chart: semaphoreui/semaphore
+semaphore_helm_timeout: 10m
+semaphore_helm_values:
+  ingress:
+    enabled: true
+    ingressClassName: traefik
+    annotations:
+      cert-manager.io/cluster-issuer: letsencrypt-prod
+      traefik.ingress.kubernetes.io/router.entrypoints: websecure
+    hostname: semaphore.{{ domain }}
+    hosts:
+      - host: semaphore.{{ domain }}
+        paths:
+          - path: /
+            pathType: Prefix
+    tls:
+      - secretName: semaphore-tls
+        hosts:
+          - semaphore.{{ domain }}
+  persistence:
+    enabled: false  # uses internal DB or external
+  postgresql:
+    enabled: false  # using external CNPG postgres via database config
+  database:
+    type: postgres
+    host: postgres-cluster-rw.databases.svc.cluster.local
+    port: 5432
+    name: semaphore
+    username: admin
+    password: "{{ cnpg_admin_password }}"
+  resources:
+    requests:
+      cpu: 200m
+      memory: 256Mi
+    limits:
+      memory: 512Mi
+
+# ---------------------------------------------------------------------------
+# n8n — workflow automation (official Helm chart)
+# ---------------------------------------------------------------------------
+n8n_namespace: n8n
+n8n_release_name: n8n
+n8n_chart: oci://ghcr.io/n8n-io/n8n-helm-chart/n8n
+n8n_chart_version: 1.17.0
+n8n_helm_timeout: 10m
+# Owner account. It is NOT part of the Helm release: n8n keeps users in its
+# Postgres database, and the owner can only be created through
+# /rest/owner/setup while `showSetupOnFirstLoad` is true. The task
+# "n8n — create owner account when the instance is unconfigured" does that
+# idempotently (it is a no-op on an already configured instance).
+# The password lives in roles/k8s_apps/.credentials/n8n_admin_password
+# (generated once by the ansible.builtin.password lookup, never committed).
+n8n_admin_email: "admin@example.com"
+n8n_admin_first_name: "Maxim"
+n8n_admin_last_name: "Gribanov"
+n8n_helm_values:
+  replicaCount: 1
+
+  # Pull through the Harbor docker-hub proxy cache instead of docker.n8n.io:
+  # the vendor mirror enforces an anonymous pull-rate limit, which made Trivy
+  # image scans fail with TOOMANYREQUESTS (the scan then aborts the whole
+  # report). Harbor caches upstream once and answers anonymously in-cluster.
+  image:
+    repository: harbor.{{ domain }}/dockerhub/n8nio/n8n
+    tag: "2.44.5"
+
+  # RWO PVC (longhorn) + rollingUpdate => "Multi-Attach error" on every image/chart
+  # upgrade: the new pod cannot attach the volume while the old pod still holds it.
+  # Recreate keeps the single volume safe.
+  # NOTE: the n8n chart renders this block verbatim (`toYaml .Values.strategy`), so
+  # `rollingUpdate` must be OMITTED entirely — passing `rollingUpdate: null` renders
+  # a literal null and the API rejects it
+  # ("spec.strategy.rollingUpdate: Forbidden: may not be specified when strategy type is 'Recreate'").
+  strategy:
+    type: Recreate
+
+  queueMode:
+    enabled: false
+
+  ingress:
+    enabled: true
+    className: traefik
+    annotations:
+      cert-manager.io/cluster-issuer: letsencrypt-prod
+      traefik.ingress.kubernetes.io/router.entrypoints: websecure
+    hosts:
+      - host: n8n.{{ domain }}
+        paths:
+          - path: /
+            pathType: Prefix
+    tls:
+      - secretName: n8n-tls
+        hosts:
+          - n8n.{{ domain }}
+
+  persistence:
+    enabled: true
+    accessModes: ["ReadWriteOnce"]
+    storageClassName: {{ storage_class }}
+    size: 10Gi
+
+  database:
+    type: postgresdb
+    useExternal: true
+    host: postgres-cluster-rw.databases.svc.cluster.local
+    port: 5432
+    database: n8n
+    schema: "public"
+    user: admin
+    passwordSecret:
+      name: n8n-db-password
+      key: password
+
+  secretRefs:
+    env:
+      N8N_ENCRYPTION_KEY: "{{ n8n_encryption_key }}"
+      N8N_HOST: n8n.{{ domain }}
+      N8N_PROTOCOL: https
+      N8N_PORT: "5678"
+
+  resources:
+    main:
+      requests:
+        cpu: 200m
+        memory: 512Mi
+      limits:
+        memory: 1Gi
+
+  pdb:
+    enabled: true
+    minAvailable: 1
+
+# ---------------------------------------------------------------------------
+# Karma — Alertmanager dashboard
+# ---------------------------------------------------------------------------
+karma_namespace: karma
+karma_release_name: karma
+karma_chart: mesosphere/karma
+karma_chart_version: 2.0.3
+karma_helm_timeout: 10m
+karma_helm_values:
+  ingress:
+    enabled: true
+    annotations:
+      cert-manager.io/cluster-issuer: letsencrypt-prod
+      traefik.ingress.kubernetes.io/router.entrypoints: websecure
+    hosts:
+      - karma.{{ domain }}
+    tls:
+      - secretName: karma-tls
+        hosts:
+          - karma.{{ domain }}
+  env:
+    - name: ALERTMANAGER_URI
+      value: http://prometheus-kube-prometheus-alertmanager.monitoring:9093
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      memory: 256Mi
+
+# ---------------------------------------------------------------------------
+# OpenSearch
+# ---------------------------------------------------------------------------
+opensearch_namespace: opensearch
+opensearch_release_name: opensearch
+opensearch_chart: opensearch/opensearch
+# Chart is pinned: the release was installed from 3.7.0, while the repo now
+# carries 3.11.0 (OpenSearch 3.10.x). An unpinned run would drag the running
+# cluster through a major app upgrade on a single-node setup.
+opensearch_chart_version: "3.7.0"
+opensearch_helm_timeout: 15m
+opensearch_helm_values:
+  singleNode: true
+  persistence:
+    enabled: true
+    # NOTE: OpenSearch использует longhorn-2rep (2 реплики), т.к. 3 реплики x 20Gi
+    # не помещаются: storage-1/2 в DiskPressure (запланировано 239/254Gi при 242Gi),
+    # свободно >=20Gi только на storage-3 (46.7G) и worker-2 (25.8G) — ровно 2 диска.
+    # Том создаётся пустым, данные не теряются.
+    storageClass: longhorn-2rep
+    size: 20Gi
+  opensearchJavaOpts: "-Xms2g -Xmx2g"
+  extraEnvs:
+    - name: OPENSEARCH_INITIAL_ADMIN_PASSWORD
+      value: "{{ opensearch_admin_password }}"
+  resources:
+    requests:
+      cpu: 1
+      memory: 2Gi
+    limits:
+      memory: 4Gi
+  # Ingress is rendered as an explicit Traefik IngressRoute (see 11-enduser.yml):
+  # the backend speaks HTTPS with the security plugin's self-signed certificate,
+  # and the Ingress-provider serversTransport annotation is not honoured by
+  # Traefik v3.1, so a CRD route with scheme+serversTransport is used instead.
+  ingress:
+    enabled: false
+  # NOTE: chart opensearch/opensearch 3.7.0 ships no Dashboards templates
+  # (the `dashboards:` values key is ignored), so the UI is a separate release.
+
+# ---------------------------------------------------------------------------
+# OpenSearch Dashboards — the web UI for the OpenSearch cluster above
+# ---------------------------------------------------------------------------
+# Separate chart: 3.7.0 keeps the Dashboards version in step with the core
+# cluster (mismatched 3.10 UI against 3.7 core is untested).
+opensearch_dashboards_namespace: opensearch
+opensearch_dashboards_release_name: opensearch-dashboards
+opensearch_dashboards_chart: opensearch/opensearch-dashboards
+opensearch_dashboards_chart_version: "3.7.0"
+opensearch_dashboards_helm_timeout: 10m
+# Secret (keys: username, password, cookie) rendered from vault by
+# tasks/11-enduser.yml, which the chart mounts as env variables.
+opensearch_dashboards_account_secret: opensearch-dashboards-account
+opensearch_dashboards_helm_values:
+  opensearchHosts: "https://opensearch-cluster-master:9200"
+  opensearchAccount:
+    secret: opensearch-dashboards-account
+  extraEnvs:
+    # The core cluster serves the security plugin's self-signed certificate;
+    # traffic stays inside the namespace, so verification is disabled here.
+    - name: OPENSEARCH_SSL_VERIFICATION_MODE
+      value: "none"
+    # Kibana/OSD refuses to start as root; the chart's image defaults to uid 1000.
+    - name: DISABLE_SECURITY_DASHBOARDS_PLUGIN
+      value: "false"
+  resources:
+    requests:
+      cpu: 100m
+      memory: 512Mi
+    limits:
+      memory: 1Gi
+  ingress:
+    enabled: false
+  service:
+    port: 5601
+
+# ---------------------------------------------------------------------------
+# Patroni — HA PostgreSQL operator
+# ---------------------------------------------------------------------------
+patroni_namespace: patroni
+patroni_release_name: patroni
+patroni_chart: ./charts/patroni  # or use bitnami/patroni
+patroni_helm_timeout: 15m
+patroni_helm_values:
+  fullnameOverride: patroni
+  postgresql:
+    replicaCount: 3
+    pg_hba:
+      - local all all trust
+      - host all all 127.0.0.1/32 trust
+      - host all all 10.0.0.0/8 md5
+      - host all all 192.168.0.0/16 md5
+    parameters:
+      max_connections: "200"
+      shared_buffers: "512MB"
+      work_mem: "64MB"
+      maintenance_work_mem: "128MB"
+      effective_cache_size: "2GB"
+      wal_level: logical
+      max_wal_senders: "10"
+      max_replication_slots: "10"
+  persistence:
+    enabled: true
+    storageClass: {{ storage_class }}
+    size: 20Gi
+  resources:
+    requests:
+      cpu: 500m
+      memory: 1Gi
+    limits:
+      memory: 2Gi
+
+# ---------------------------------------------------------------------------
+# Kubernetes Dashboard
+# ---------------------------------------------------------------------------
+dashboard_namespace: kubernetes-dashboard
+dashboard_release_name: kubernetes-dashboard
+dashboard_chart: kubernetes-dashboard/kubernetes-dashboard
+dashboard_helm_timeout: 10m
+dashboard_helm_values:
+  ingress:
+    enabled: true
+    ingressClassName: traefik
+    annotations:
+      cert-manager.io/cluster-issuer: letsencrypt-prod
+      traefik.ingress.kubernetes.io/router.entrypoints: websecure
+    hosts:
+      - dashboard.{{ domain }}
+    tls:
+      - secretName: dashboard-tls
+        hosts:
+          - dashboard.{{ domain }}
+  service:
+    externalPort: 443
+  protocolHttp: false
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 512Mi
+  rbac:
+    clusterReadOnlyRole: true
+  serviceAccount:
+    name: kubernetes-dashboard
+
+# ---------------------------------------------------------------------------
+# Headlamp — Kubernetes web UI
+# ---------------------------------------------------------------------------
+# The portal card headlamp.<domain> existed since the beginning, but the app was
+# never deployed (no namespace, no release) — so the card led nowhere. Headlamp
+# needs cluster-read access: the chart's default clusterRoleBinding points at
+# cluster-admin, which is too broad; rbac.clusterRoleName is left at the chart
+# default only after review, see tasks/11-enduser.yml.
+headlamp_namespace: headlamp
+headlamp_release_name: headlamp
+headlamp_chart: headlamp/headlamp
+headlamp_helm_timeout: 10m
+headlamp_helm_values:
+  ingress:
+    enabled: true
+    ingressClassName: traefik
+    annotations:
+      cert-manager.io/cluster-issuer: letsencrypt-prod
+      traefik.ingress.kubernetes.io/router.entrypoints: websecure
+    hosts:
+      - host: headlamp.{{ domain }}
+        paths:
+          - path: /
+            type: Prefix
+    tls:
+      - secretName: headlamp-tls
+        hosts:
+          - headlamp.{{ domain }}
+  service:
+    port: 80
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+  podSecurityContext:
+    fsGroup: 1000
+  securityContext:
+    runAsNonRoot: true
+    privileged: false
+    allowPrivilegeEscalation: false
+  # The chart default binds the ServiceAccount to cluster-admin. That is far
+  # broader than a browsing UI needs; bind the built-in read-only "view"
+  # ClusterRole instead (read-mostly, and notably NOT secrets).
+  clusterRoleBinding:
+    create: true
+    clusterRoleName: view

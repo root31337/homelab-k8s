@@ -1,0 +1,130 @@
+---
+# =============================================================================
+# k8s_apps role — task dispatcher
+#
+# This is the main entry point for the role. It includes sub-task files
+# in dependency order. Each sub-task file can be overridden or skipped by
+# setting the appropriate variable.
+# =============================================================================
+
+- name: Include namespace creation tasks
+  ansible.builtin.include_tasks: namespaces.yml
+  when: k8s_apps_skip_namespaces is not defined or not k8s_apps_skip_namespaces
+
+- name: Include Helm repository tasks
+  ansible.builtin.include_tasks: helm_repos.yml
+  when: k8s_apps_skip_helm_repos is not defined or not k8s_apps_skip_helm_repos
+
+- name: Include node role labels and storage tolerations
+  ansible.builtin.import_tasks: 00-node-labels.yml
+  tags: [node_labels]
+
+- name: Include CoreDNS ingress host overrides
+  ansible.builtin.import_tasks: 01a-coredns.yml
+  when: coredns_internal_hosts_enabled | default(true) | bool
+  tags: [coredns, dns]
+
+- name: Include cert-manager tasks
+  ansible.builtin.import_tasks: 02-cert-manager.yml
+  when: cert_manager_enabled | default(false) | bool
+  tags: [cert-manager]
+
+- name: Include database tasks (CNPG + Redis)
+  ansible.builtin.import_tasks: 03-databases.yml
+  when: databases_enabled | default(true) | bool
+  tags: [databases]
+
+- name: Include MinIO tasks (S3 object storage)
+  ansible.builtin.import_tasks: 04-minio.yml
+  when: minio_enabled | default(false) | bool
+  tags: [minio]
+
+- name: Include monitoring tasks (Prometheus, Grafana, Loki, VM, OTEL, Uptime Kuma, cert-exporter)
+  ansible.builtin.import_tasks: 05-monitoring.yml
+  when: >
+    grafana_enabled | default(false) | bool
+    or loki_enabled | default(false) | bool
+    or prometheus_enabled | default(false) | bool
+    or victoria_metrics_enabled | default(false) | bool
+    or otel_collector_enabled | default(false) | bool
+    or uptime_kuma_enabled | default(false) | bool
+    or cert_exporter_enabled | default(false) | bool
+    or fluent_bit_enabled | default(false) | bool
+  tags: [monitoring]
+
+- name: Include GitOps / CICD tasks (ArgoCD, Argo Workflows, GitLab, GitLab Runner, Jenkins)
+  ansible.builtin.import_tasks: 06-gitops.yml
+  when: >
+    argocd_enabled | default(false) | bool
+    or argo_workflows_enabled | default(false) | bool
+    or gitlab_enabled | default(false) | bool
+    or gitlab_runner_enabled | default(false) | bool
+    or jenkins_enabled | default(false) | bool
+  tags: [gitops]
+
+- name: Include streaming / messaging tasks (Apache Kafka + Redpanda Console + AKHQ)
+  ansible.builtin.import_tasks: 07-streaming.yml
+  when: >
+    kafka_enabled | default(false) | bool
+    or redpanda_enabled | default(false) | bool
+    or akhq_enabled | default(false) | bool
+  tags: [streaming]
+
+- name: Include RabbitMQ tasks (message broker)
+  ansible.builtin.import_tasks: 11-rabbitmq.yml
+  when: rabbitmq_enabled | default(false) | bool
+  tags: [rabbitmq, streaming]
+
+- name: Include registry tasks (Harbor, Nexus, Docker Registry)
+  ansible.builtin.import_tasks: 08-registry.yml
+  when: >
+    harbor_enabled | default(false) | bool
+    or nexus_enabled | default(false) | bool
+    or docker_registry_enabled | default(false) | bool
+  tags: [registry]
+
+- name: Include security tasks (Keycloak, Vault, Kyverno, Sealed Secrets, OpenVAS)
+  ansible.builtin.import_tasks: 09-security.yml
+  when: >
+    keycloak_enabled | default(false) | bool
+    or vault_enabled | default(false) | bool
+    or kyverno_enabled | default(false) | bool
+    or sealed_secrets_enabled | default(false) | bool
+    or openvas_enabled | default(false) | bool
+    or greenbone_enabled | default(false) | bool
+  tags: [security]
+
+- name: Include k8up tasks (backup operator)
+  ansible.builtin.import_tasks: 10-k8up.yml
+  tags: [k8up]
+
+- name: Include Trivy Operator tasks (vulnerability scanning)
+  ansible.builtin.import_tasks: 12-trivy.yml
+  when: trivy_operator_enabled | default(false) | bool
+  tags: [trivy, security]
+
+- name: Include end-user app tasks (Nextcloud, Home Assistant, Matrix, Jitsi, etc.)
+  ansible.builtin.import_tasks: 11-enduser.yml
+  when: >
+    home_assistant_enabled | default(false) | bool
+    or nextcloud_enabled | default(false) | bool
+    or docuwiki_enabled | default(false) | bool
+    or matrix_enabled | default(false) | bool
+    or element_enabled | default(false) | bool
+    or jitsi_enabled | default(false) | bool
+    or headlamp_enabled | default(false) | bool
+    or semaphore_enabled | default(false) | bool
+    or n8n_enabled | default(false) | bool
+    or karma_enabled | default(false) | bool
+    or opensearch_enabled | default(false) | bool
+    or dashboard_enabled | default(false) | bool
+  tags: [enduser]
+
+- name: Include access control tasks (basic auth / LAN allowlist for all ingresses)
+  ansible.builtin.import_tasks: 13-access-control.yml
+  when: access_control_enabled | default(true) | bool
+  tags: [access_control]
+
+- name: Include local-k8s-ai-agent tasks (Ollama + read-only cluster assistant)
+  ansible.builtin.import_tasks: 14-ai-agent.yml
+  tags: [ai_agent]

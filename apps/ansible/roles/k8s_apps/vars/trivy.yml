@@ -1,0 +1,168 @@
+---
+# =============================================================================
+# Trivy Operator variables
+# Aqua Trivy Operator — Kubernetes-native vulnerability scanner.
+# Replaces the deprecated OpenVAS deployment (see defaults/main.yml).
+# Produces ImageVulnerabilityReport / ConfigAuditReport / RbacAssessmentReport /
+# ClusterComplianceReport CRDs (scanner plugin default = Trivy).
+# =============================================================================
+
+trivy_namespace: "trivy-system"
+
+# Namespaces excluded from scanning (noise/windows-only workloads)
+# "harbor" is excluded because Harbor's own images are pulled from Docker Hub:
+# proxying them back through Harbor itself is circular, and Docker Hub's blob
+# CDN (production.cloudfront.docker.com) is unreachable from this network.
+# Harbor ships its own Trivy scanner (harbor-trivy) for those images.
+# "vault" uses hashicorp/* images that exist only on Docker Hub; the scanner
+# cannot fetch them past the same CloudFront block, so its jobs always fail.
+trivy_exclude_namespaces: "kube-system,kube-node-lease,kube-public,longhorn-system,trivy-system,harbor,vault"
+
+# Workload kinds to scan. Controllers only: a Deployment is covered by its
+# ReplicaSet, so scanning "pod" as well doubled every scan and starved the
+# scan-job queue.
+trivy_target_workloads: "replicaset,statefulset,daemonset,cronjob,job"
+
+# Environment for the in-cluster Trivy server. The chart renders it from
+# trivy.valuesFromConfigMap (envFrom), because the chart's own scanner ConfigMap
+# stores keys like trivy.dbRepository — dotted names are not valid environment
+# variable names, kubelet drops them, and the server would fall back to the
+# trivy default repositories on ghcr.io.
+trivy_server_env_configmap: "trivy-server-env"
+trivy_server_env:
+  TRIVY_DB_REPOSITORY: "mirror.gcr.io/aquasec/trivy-db"
+  TRIVY_JAVA_DB_REPOSITORY: "mirror.gcr.io/aquasec/trivy-java-db"
+
+
+# Helm chart configuration
+trivy_helm_repo_name: "aquasecurity"
+trivy_helm_repo_url: "https://aquasecurity.github.io/helm-charts"
+trivy_chart_name: "trivy-operator"
+trivy_chart_version: "0.34.0"
+
+# TTL for automatic cleanup of finished Trivy scan Jobs (e.g. "1h", "24h")
+# The concurrency limit counts finished Jobs too, so a long TTL lets completed
+# jobs occupy every slot: the operator then logs "Checking scan jobs limit
+# count=4 limit=4" and pushes work back forever. Keep TTL well below the time
+# it takes to produce a full cluster sweep.
+trivy_scan_job_ttl: "5m"
+
+# Helm values for the Trivy Operator deployment
+# Keys follow the aquasecurity/trivy-operator chart (values.yaml).
+trivy_helm_values:
+  excludeNamespaces: "{{ trivy_exclude_namespaces }}"
+  targetWorkloads: "{{ trivy_target_workloads }}"
+  serviceAccount:
+    create: true
+    name: trivy-operator
+  operator:
+    # The chart renders the in-cluster Trivy server itself when this is on:
+    # StatefulSet trivy-server + Service trivy-service (4954), and it force-sets
+    # trivy.mode=ClientServer with trivy.serverURL=http://trivy-service.<ns>:4954.
+    # Until 2026-12-10 the server and its redis cache were hand-created
+    # Deployments: no playbook created them, nothing upgraded them, and their
+    # cache lived in redis (an extra component on a 24 GiB worker).
+    builtInTrivyServer: true
+    # Root cause of the 2026-12-10 ResourceExhausted loop is now understood (the
+    # report exceeds the etcd/apiserver 2 MiB write ceiling; workload is skipped
+    # via trivyOperator.skipResourceByLabels). Dev mode stack traces no longer
+    # needed.
+    logDevMode: false
+    # 5m deadline killed large multi-container images (DeadlineExceeded);
+    # keep parallelism below the trivy-server capacity so jobs don't queue.
+    scanJobTimeout: "15m"
+    scanJobsConcurrentLimit: 6
+    replicas: 1
+    # Auto-remove completed scan Jobs after this TTL
+    scanJobTTL: "{{ trivy_scan_job_ttl }}"
+    # Only produce vulnerability scans for the current revision of workloads
+    vulnerabilityScannerScanOnlyCurrentRevisions: true
+    configAuditScannerScanOnlyCurrentRevisions: true
+    metrics:
+      enabled: false
+  # Placement. Scan jobs are pinned to the storage nodes (250 GiB disks, 52-79
+  # GiB free) instead of the workers (80 GiB, 63% of it Longhorn replicas, at
+  # 83-85% used on 2026-12-10). A scan job is one pod per workload revision, up
+  # to scanJobsConcurrentLimit (6) at a time, 1 CPU / 1 GiB limits and a /tmp
+  # emptyDir for the report — bursty scratch + CPU, not a long-lived consumer.
+  # Note the image pulls themselves are done by trivy-server, not by the job:
+  # the job runs `trivy image --server` and the server fetches layers from the
+  # registry. So this moves the job churn off the workers; the server's own
+  # cache lives on its PVC (5Gi on longhorn-single).
+  #
+  # Both nodeSelector keys are needed: the top-level one applies to the
+  # trivy-server StatefulSet rendered by builtInTrivyServer, the operator-level
+  # one goes into the trivy-operator ConfigMap as scanJob.nodeSelector.
+  #
+  # scanJobNodeSelector lands in the trivy-operator ConfigMap as
+  # scanJob.nodeSelector. trivy-system must stay out of the kyverno policy
+  # schedule-on-worker-nodes: the worker selector it injects would be merged
+  # with this one and no node carries both roles.
+  nodeSelector:
+    node-role.kubernetes.io/storage: ""
+  trivyOperator:
+    scanJobNodeSelector:
+      node-role.kubernetes.io/storage: ""
+    # Skip resources that carry any of these label KEYS. trivy-operator v0.32
+    # only skips by label (workload.SkipProcessing reads resource.GetLabels()
+    # against GetSkipResourceByLabels()); there is NO per-workload skip
+    # annotation in this version, so a trivy.skip=true annotation is ignored.
+    # uptime-kuma carries this label (see 05-monitoring.yml) because its image
+    # produces a ~2.2 MiB VulnerabilityReport — above the kube-apiserver etcd
+    # client's hard 2 MiB write cap — which can never be persisted, so scanning
+    # it would hot-loop forever (see docs/SERVICES.md).
+    skipResourceByLabels: "trivy-operator.aquasecurity.github.io/ignore-scan"
+  tolerations: []
+  resources:
+    limits:
+      # 512Mi -> OOMKilled (exit 137) on large multi-container workloads
+      memory: 1Gi
+    requests:
+      cpu: 100m
+      memory: 256Mi
+  # Trivy scanner settings. Mode/serverURL are supplied by
+  # operator.builtInTrivyServer above (they would be silently overridden here,
+  # so they are not repeated).
+  trivy:
+    # Server-side cache. The image pulls happen in trivy-server, so its cache
+    # holds the vulnerability DB and the per-image analysis blobs; a PVC means a
+    # server restart does not re-download them over the registry again.
+    # 5Gi is the chart default and the largest replica that actually schedules:
+    # storage nodes run Longhorn with storage-over-provisioning-percentage=100,
+    # so schedulable space is maximum - scheduled - reserved, i.e. only
+    # 7.1 / 8.1 / 1.1 GiB on storage-1/2/3 (2026-12-10, 225-231 of 242 GiB
+    # already provisioned). One replica (longhorn-single) because the cache is
+    # rebuildable and the cluster is not to grow Longhorn volumes.
+    storageClassEnabled: true
+    storageClassName: "longhorn-single"
+    storageSize: "5Gi"
+    server:
+      resources:
+        requests:
+          cpu: 200m
+          memory: 512Mi
+        limits:
+          # the old hand-made Deployment ran with 2Gi; a large multi-container
+          # image scan OOMKilled the server at 1Gi
+          cpu: 1
+          memory: 2Gi
+    # Pin the trivy version: it decides both the scan-job image and the server
+    # image, and chart default would move it silently on a chart bump.
+    tag: "0.72.0"
+    # Keep reports small enough for the etcd request limit; unfixed CVEs are noise
+    severity: "CRITICAL,HIGH"
+    ignoreUnfixed: true
+    timeout: "15m0s"
+    # Java DB refresh can exceed the default scan timeout on first run
+    skipJavaDBUpdate: false
+    # The server (unlike the old Deployment) gets no TRIVY_DB_REPOSITORY from
+    # args, only env. Pull the DB through the gcr mirror like the rest of the
+    # cluster instead of the trivy default (ghcr.io).
+    valuesFromConfigMap: "{{ trivy_server_env_configmap }}"
+    resources:
+      limits:
+        cpu: 1
+        memory: 1Gi
+      requests:
+        cpu: 200m
+        memory: 256Mi

@@ -1,0 +1,79 @@
+---
+# =============================================================================
+# LAN NTP for the cluster nodes
+#
+# The nodes default to ntp.ubuntu.com, which is unreachable from this network
+# (UDP/123 times out exactly like ghcr.io / cdn01.quay.io do). On 2026-12-01
+# 12:58 systemd-timesyncd gave up on all four ubuntu.com addresses and three
+# nodes went unsynchronized:
+#
+#   node_timex_sync_status == 0 on 10.0.0.123, .124, .152
+#   -> NodeClockNotSynchronising (1 firing, 2 pending)
+#
+# There is no NTP server on the LAN either (10.0.0.100, .1 and .89 all
+# timed out on UDP/123), so the source has to be created first:
+#
+#   scp scripts/pve-ntp-server.sh user@10.0.0.100:/tmp/
+#   ssh -t user@10.0.0.100 'sudo bash /tmp/pve-ntp-server.sh'
+#
+# ...then run this playbook. PVE already runs chrony and is always on, so it
+# becomes the cluster's time source. `local stratum 10` in the PVE config keeps
+# it serving even if its own upstream is unreachable -> nodes stay consistent
+# with each other, which is what etcd and TLS actually need.
+#
+# Usage (from the ansible/ directory):
+#   ansible-playbook playbooks/node_ntp.yml --vault-password-file ~/.vault-password \
+#     -e ansible_ssh_private_key_file=$HOME/.ssh/id_rsa
+# =============================================================================
+
+- name: Point systemd-timesyncd at the LAN NTP server
+  hosts: k8s_cluster
+  become: true
+  gather_facts: false
+
+  vars:
+    lan_ntp_server: "10.0.0.100"
+
+  tasks:
+    - name: Ensure systemd-timesyncd is installed and running
+      ansible.builtin.systemd:
+        name: systemd-timesyncd
+        enabled: true
+        state: started
+
+    - name: Ensure the timesyncd drop-in directory exists
+      ansible.builtin.file:
+        path: /etc/systemd/timesyncd.conf.d
+        state: directory
+        mode: "0755"
+
+    - name: Point timesyncd at the LAN server
+      ansible.builtin.copy:
+        dest: /etc/systemd/timesyncd.conf.d/90-lan-ntp.conf
+        mode: "0644"
+        content: |
+          # Managed by ansible/playbooks/node_ntp.yml
+          # ntp.ubuntu.com is unreachable from this network (UDP/123 times out),
+          # so the cluster takes time from the PVE host on the LAN.
+          [Time]
+          NTP={{ lan_ntp_server }}
+          FallbackNTP={{ lan_ntp_server }}
+      notify: restart systemd-timesyncd
+
+    - name: Restart timesyncd now so the sync state reflects the new server
+      ansible.builtin.meta: flush_handlers
+
+    - name: Wait for the clock to report synchronized
+      ansible.builtin.command:
+        cmd: timedatectl show -p NTPSynchronized --value
+      register: _ntp_synced
+      changed_when: false
+      retries: 30
+      delay: 10
+      until: _ntp_synced.stdout | trim == 'yes'
+
+  handlers:
+    - name: restart systemd-timesyncd
+      ansible.builtin.systemd:
+        name: systemd-timesyncd
+        state: restarted

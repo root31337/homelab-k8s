@@ -1,0 +1,25 @@
+---
+# registry.yml.example — schema of the vault-encrypted registry.yml
+#
+# The REAL registry.yml is ansible-vault encrypted (AES256) and kept ONLY in the
+# local-only (gitignored) copy of this repo. It is
+# NOT published here. To deploy, create registry.yml from this schema, encrypt it,
+# and pass --vault-password-file at runtime.
+#
+# Values below are illustrative placeholders — never commit real credentials.
+#
+docker_registry_chart_name: ""
+docker_registry_chart_version: ""
+docker_registry_host: ""
+docker_registry_pvc_size: ""
+harbor_admin_password: "CHANGE_ME"
+harbor_chart_name: ""
+harbor_chart_version: ""
+harbor_host: ""
+harbor_proxy_project_name: ""
+harbor_proxy_registry_name: ""
+harbor_proxy_registry_url: ""
+nexus_host: ""
+nexus_image: ""
+nexus_pvc_size: ""
+nexus_storage_class: ""

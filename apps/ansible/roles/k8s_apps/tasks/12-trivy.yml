@@ -1,0 +1,146 @@
+# =============================================================================
+# Step 12: Trivy Operator (Kubernetes-native vulnerability scanning)
+# Aqua Trivy Operator is deployed via Helm from the aquasecurity repo.
+# It replaces the deprecated OpenVAS deployment (see defaults/main.yml).
+#
+# Resources:
+#   1. trivy-system namespace
+#   2. Trivy Operator Helm release (operator + scanner plugin + CRDs)
+#   3. Operator watches workloads -> writes ImageVulnerabilityReport CRDs
+# =============================================================================
+
+- name: "Trivy | Load vars"
+  ansible.builtin.include_vars: trivy.yml
+  tags: [trivy, security]
+
+- name: "Trivy | Verify trivy-system namespace exists"
+  kubernetes.core.k8s:
+    state: present
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      apiVersion: v1
+      kind: Namespace
+      metadata:
+        name: "{{ trivy_namespace }}"
+  tags: [trivy, security]
+
+- name: "Trivy | Add Helm repository"
+  kubernetes.core.helm_repository:
+    name: "{{ trivy_helm_repo_name }}"
+    repo_url: "{{ trivy_helm_repo_url }}"
+  tags: [trivy, security]
+
+- name: "Trivy | Create temp file for Helm values"
+  ansible.builtin.tempfile:
+    state: file
+    suffix: .trivy-values.yml
+  register: _trivy_helm_values_file
+  # temp-file plumbing, not cluster state
+  changed_when: false
+  tags: [trivy, security]
+
+- name: "Trivy | Write Helm values to temp file"
+  ansible.builtin.copy:
+    dest: "{{ _trivy_helm_values_file.path }}"
+    content: "{{ trivy_helm_values | to_nice_yaml }}"
+  changed_when: false
+  tags: [trivy, security]
+
+- name: "Trivy | Ensure the server environment ConfigMap exists"
+  kubernetes.core.k8s:
+    state: present
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: "{{ trivy_server_env_configmap }}"
+        namespace: "{{ trivy_namespace }}"
+        labels:
+          app.kubernetes.io/name: trivy-server
+          app.kubernetes.io/part-of: trivy-operator
+      data: "{{ trivy_server_env }}"
+  tags: [trivy, security]
+
+- name: "Trivy | Install Trivy Operator via Helm"
+  ansible.builtin.shell: |
+    set -e
+    helm upgrade --install {{ trivy_chart_name }} {{ trivy_helm_repo_name }}/{{ trivy_chart_name }} \
+      --namespace "{{ trivy_namespace }}" \
+      --create-namespace \
+      --kubeconfig "{{ kubeconfig_path }}" \
+      --values "{{ _trivy_helm_values_file.path }}" \
+      --reset-values \
+      --force-conflicts \
+      --take-ownership \
+      --history-max 10 \
+      {% if trivy_chart_version is defined %}--version {{ trivy_chart_version }}{% endif %}
+  register: _trivy_helm_result
+  changed_when: '"upgraded" in _trivy_helm_result.stdout or "installed" in _trivy_helm_result.stdout'
+  retries: 3
+  tags: [trivy, security]
+
+- name: "Trivy | Clean up temp Helm values file"
+  ansible.builtin.file:
+    path: "{{ _trivy_helm_values_file.path }}"
+    state: absent
+  changed_when: false
+  tags: [trivy, security]
+
+- name: "Trivy | Wait for Trivy Operator deployment to be ready"
+  kubernetes.core.k8s_info:
+    api: apps/v1
+    kind: Deployment
+    namespace: "{{ trivy_namespace }}"
+    name: "trivy-operator"
+  register: _trivy_deploy
+  retries: 20
+  delay: 10
+  until: >
+    _trivy_deploy.resources |
+    default([]) |
+    selectattr('status', 'defined') |
+    selectattr('status.availableReplicas', 'defined') |
+    map(attribute='status.availableReplicas') |
+    select('gt', 0) |
+    list | length > 0
+  tags: [trivy, security]
+
+- name: "Trivy | Wait for the chart-managed Trivy server to be ready"
+  kubernetes.core.k8s_info:
+    api: apps/v1
+    kind: StatefulSet
+    namespace: "{{ trivy_namespace }}"
+    name: "trivy-server"
+  register: _trivy_server_sts
+  retries: 30
+  delay: 10
+  until: >
+    _trivy_server_sts.resources |
+    default([]) |
+    selectattr('status', 'defined') |
+    selectattr('status.readyReplicas', 'defined') |
+    map(attribute='status.readyReplicas') |
+    select('gt', 0) |
+    list | length > 0
+  tags: [trivy, security]
+
+# The server and its redis cache used to be Deployments/Service created by hand
+# on 2026-10-20 (no playbook, no PVC, cache in redis). The chart now renders
+# StatefulSet trivy-server + Service trivy-service with a PVC cache, so the old
+# objects are only duplicates of a stale image — remove them after the new
+# server is serving (both listen on 4954, so ordering keeps scans working).
+- name: "Trivy | Remove the hand-made server and redis cache"
+  kubernetes.core.k8s:
+    state: absent
+    kubeconfig: "{{ kubeconfig_path }}"
+    namespace: "{{ trivy_namespace }}"
+    api_version: "{{ item.api_version }}"
+    kind: "{{ item.kind }}"
+    name: "{{ item.name }}"
+  loop:
+    - { api_version: apps/v1, kind: Deployment, name: trivy-server }
+    - { api_version: v1, kind: Service, name: trivy-server }
+    - { api_version: apps/v1, kind: Deployment, name: trivy-redis }
+    - { api_version: v1, kind: Service, name: trivy-redis }
+  tags: [trivy, security]

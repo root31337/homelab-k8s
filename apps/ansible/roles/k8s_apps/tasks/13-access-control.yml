@@ -1,0 +1,103 @@
+---
+# =============================================================================
+# Access control for ingress hosts
+#
+# auth-proxy (k8s-manifests/auth-proxy.yaml) implements conditional auth:
+#   - RFC1918 / loopback clients (LAN, VPN) -> allowed without a password
+#   - everything else                      -> HTTP basic auth (admin/...)
+#
+# The forwardAuth Middleware lives in the `traefik` namespace, so hosts in any
+# namespace reference it cross-namespace as `traefik-basic-auth@kubernetescrd`
+# (qualified `<namespace>-<name>@kubernetescrd` form; the unqualified form is
+# resolved against the ingress namespace and fails with
+# `middleware "basic-auth@kubernetescrd" does not exist` -> Traefik drops the
+# router and the host answers 404).
+#
+# Helm charts recreate ingresses/annotations on upgrade, so the sweep at the
+# end of this file re-applies the annotation on every converge.
+# =============================================================================
+
+- name: Access control | Ensure auth-proxy forwardAuth service is deployed
+  kubernetes.core.k8s:
+    state: present
+    src: "{{ playbook_dir }}/../../k8s-manifests/auth-proxy.yaml"
+    kubeconfig: "{{ kubeconfig_path }}"
+    apply: true
+  register: access_control_auth_proxy
+  tags: [access_control]
+
+- name: Access control | Roll auth-proxy so config changes take effect
+  kubernetes.core.k8s:
+    state: patched
+    api_version: apps/v1
+    kind: Deployment
+    name: auth-proxy
+    namespace: auth-proxy
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      spec:
+        template:
+          metadata:
+            annotations:
+              kubectl.kubernetes.io/restartedAt: "{{ ansible_date_time.iso8601 }}"
+  when: access_control_auth_proxy.changed | default(false)
+  tags: [access_control]
+
+- name: Access control | Look up the docker-registry ingress
+  kubernetes.core.k8s_info:
+    api_version: networking.k8s.io/v1
+    kind: Ingress
+    name: docker-registry
+    namespace: docker-registry
+    kubeconfig: "{{ kubeconfig_path }}"
+  register: access_control_registry_ingress
+  tags: [access_control]
+
+- name: Access control | Fix ingress class for hosts stuck on the removed nginx controller
+  kubernetes.core.k8s:
+    state: patched
+    api_version: networking.k8s.io/v1
+    kind: Ingress
+    name: docker-registry
+    namespace: docker-registry
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      spec:
+        ingressClassName: traefik
+  when:
+    - access_control_registry_ingress.resources | length > 0
+    - (access_control_registry_ingress.resources[0].spec.ingressClassName | default('')) != 'traefik'
+  tags: [access_control]
+
+- name: Access control | List all ingresses
+  kubernetes.core.k8s_info:
+    api_version: networking.k8s.io/v1
+    kind: Ingress
+    kubeconfig: "{{ kubeconfig_path }}"
+  register: access_control_ingresses
+  tags: [access_control]
+
+- name: Access control | Attach basic-auth middleware to every Traefik ingress
+  kubernetes.core.k8s:
+    state: patched
+    api_version: networking.k8s.io/v1
+    kind: Ingress
+    name: "{{ item.metadata.name }}"
+    namespace: "{{ item.metadata.namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      metadata:
+        annotations:
+          traefik.ingress.kubernetes.io/router.middlewares: "{{ access_control_middleware }}"
+  loop: "{{ access_control_ingresses.resources }}"
+  loop_control:
+    label: "{{ item.metadata.namespace }}/{{ item.metadata.name }}"
+  when: >-
+    (item.spec.ingressClassName | default('')) == 'traefik'
+    and (item.metadata.annotations | default({})).get('traefik.ingress.kubernetes.io/router.middlewares', '') != access_control_middleware
+  tags: [access_control]
+
+- name: Access control | Report protected ingress count
+  ansible.builtin.debug:
+    msg: "{{ access_control_ingresses.resources | selectattr('spec.ingressClassName', 'equalto', 'traefik') | list | length }} Traefik ingress(es) now enforce basic-auth for non-LAN clients"
+  tags: [access_control]

@@ -1,0 +1,49 @@
+# Terraform state & local
+.terraform/
+terraform.tfstate*
+*.backup
+*.tfvars
+*.tfvars.json
+*.retry
+
+# Ansible runtime
+/ansible/kubeconfig
+/ansible/inventory/k8s_inventory.ini
+.vault_pass
+*.retry
+
+# Generated shared vars — source of truth is prod.tfvars (gitignored).
+# Commit only zz_generated.yml.example.
+/ansible/group_vars/all/zz_generated.yml
+
+# SSH keys — never commit
+~/.ssh/
+**/id_rsa
+**/id_rsa.pub
+
+# Local tool caches
+.codegraph/
+.headroom/
+.serena/
+.playwright-mcp/
+.ruff_cache/
+__pycache__/
+*.sqlite
+*.sqlite3
+
+# OpenCode agent config — personal
+config.json
+opencode.json
+opencode.jsonc
+
+# Vault / live secrets — never commit.
+*.vault-credentials.txt
+vault-credentials.txt
+
+# Local deployment footprints (not IaC)
+etc-hosts.txt
+osiris/
+k8s-manifests/osiris/
+
+# Backups pulled locally
+backups/

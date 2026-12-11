@@ -1,0 +1,19 @@
+# Traefik Dashboard TLS Certificate
+# =============================================================================
+# Creates a Let's Encrypt certificate for traefik.example.com
+# Applied automatically during bootstrap. On re-deploy, cert-manager
+# will check the existing secret and re-issue if needed.
+# =============================================================================
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: traefik-dashboard-tls
+  namespace: traefik
+spec:
+  secretName: traefik-dashboard-tls
+  issuerRef:
+    name: letsencrypt-prod
+    kind: ClusterIssuer
+  commonName: traefik.example.com
+  dnsNames:
+    - traefik.example.com

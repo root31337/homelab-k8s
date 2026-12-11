@@ -1,0 +1,29 @@
+---
+# k8up.yml.example — schema of the vault-encrypted k8up.yml
+#
+# The REAL k8up.yml is ansible-vault encrypted (AES256) and kept ONLY in the
+# local-only (gitignored) copy of this repo. It is
+# NOT published here. To deploy, create k8up.yml from this schema, encrypt it,
+# and pass --vault-password-file at runtime.
+#
+# Values below are illustrative placeholders — never commit real credentials.
+#
+k8up_backup_schedule: ""
+k8up_chart_version: ""
+k8up_check_schedule: ""
+k8up_helm_repo_name: ""
+k8up_helm_repo_url: ""
+k8up_helm_values: ""
+k8up_keep_daily: ""
+k8up_keep_hourly: ""
+k8up_keep_last: ""
+k8up_keep_monthly: ""
+k8up_keep_weekly: ""
+k8up_keep_yearly: ""
+k8up_namespace: ""
+k8up_prune_schedule: ""
+k8up_repo_password: "CHANGE_ME"
+k8up_s3_access_key: "CHANGE_ME"
+k8up_s3_bucket: ""
+k8up_s3_endpoint: ""
+k8up_s3_secret_key: "CHANGE_ME"

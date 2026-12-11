@@ -1,0 +1,304 @@
+---
+# =============================================================================
+# Step 3: Databases — CloudNative PG operator + PostgreSQL cluster + Redis
+#
+# Order of operations:
+#   1. Download and apply the CNPG operator manifest (server-side apply)
+#   2. Wait for the operator deployment to be Ready
+#   3. Wait for the CNPG CRD to be established
+#   4. Create the PostgreSQL cluster (3 replicas, longhorn storage)
+#   5. Create the Postgres ExternalName service
+#   6. Create Redis Deployment + Service
+#   7. Wait for CNPG primary pod to be Running
+#   8. Create admin superuser role inside PostgreSQL
+#   9. Create each application database
+# =============================================================================
+
+- name: "databases | Load vars"
+  ansible.builtin.include_vars: databases.yml
+
+# ---------------------------------------------------------------------------
+# Phase 1: CNPG Operator Installation
+# ---------------------------------------------------------------------------
+
+- name: "databases | Download CNPG operator manifest"
+  ansible.builtin.get_url:
+    url: "{{ cnpg_manifest_url }}"
+    dest: /tmp/cnpg-operator.yaml
+    mode: "0644"
+  changed_when: false
+
+- name: "databases | Apply CNPG operator (server-side kubectl apply)"
+  ansible.builtin.command:
+    cmd: >-
+      kubectl apply --server-side=true --force-conflicts
+      --kubeconfig={{ kubeconfig_path }}
+      -f /tmp/cnpg-operator.yaml
+  register: _cnpg_apply
+  changed_when: "'configured' in _cnpg_apply.stdout or 'created' in _cnpg_apply.stdout"
+  failed_when: _cnpg_apply.rc != 0
+
+- name: "databases | Make the operator tolerate an unreachable registry"
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_path }}"
+    api_version: apps/v1
+    kind: Deployment
+    name: cnpg-controller-manager
+    namespace: "{{ cnpg_operator_namespace }}"
+    definition:
+      spec:
+        template:
+          spec:
+            containers:
+              - name: manager
+                # Upstream manifest sets imagePullPolicy: Always. ghcr.io is not
+                # resolvable from the nodes, so Always put the operator into
+                # ImagePullBackOff on reschedule even though the image was
+                # already present. The image is pre-loaded on every node.
+                imagePullPolicy: IfNotPresent
+    state: patched
+
+- name: "databases | Wait for CNPG controller deployment Ready"
+  kubernetes.core.k8s_info:
+    api: v1
+    kind: Deployment
+    name: cnpg-controller-manager
+    namespace: "{{ cnpg_operator_namespace }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+  register: _cnpg_controller
+  until:
+    - _cnpg_controller.resources | length > 0
+    - _cnpg_controller.resources[0].status.readyReplicas is defined
+    - _cnpg_controller.resources[0].status.readyReplicas | int > 0
+  retries: 30
+  delay: 10
+
+- name: "databases | Wait for CNPG CRD to be established"
+  kubernetes.core.k8s_info:
+    api: apiextensions.k8s.io/v1
+    kind: CustomResourceDefinition
+    name: clusters.postgresql.cnpg.io
+    kubeconfig: "{{ kubeconfig_path }}"
+  register: _cnpg_crd
+  until:
+    - _cnpg_crd.resources | length > 0
+    - (_cnpg_crd.resources[0].status.conditions | selectattr('type', 'equalto', 'Established') | map(attribute='status') | first | default('')) == 'True'
+  retries: 30
+  delay: 5
+
+# ---------------------------------------------------------------------------
+# Phase 2: CNPG PostgreSQL Cluster
+# ---------------------------------------------------------------------------
+
+- name: "databases | Verify databases namespace exists"
+  kubernetes.core.k8s:
+    name: databases
+    api_version: v1
+    kind: Namespace
+    state: present
+    kubeconfig: "{{ kubeconfig_path }}"
+
+- name: "databases | Create CNPG PostgreSQL Cluster"
+  kubernetes.core.k8s:
+    state: present
+    kubeconfig: "{{ kubeconfig_path }}"
+    namespace: databases
+    definition:
+      apiVersion: postgresql.cnpg.io/v1
+      kind: Cluster
+      metadata:
+        name: "{{ cnpg_cluster_name }}"
+        namespace: databases
+      spec:
+        description: "PostgreSQL cluster for homelab applications"
+        instances: "{{ cnpg_instances }}"
+        imageName: "{{ cnpg_image }}"
+        enableSuperuserAccess: true
+        superuserSecret:
+          name: postgres-superuser
+        bootstrap:
+          initdb:
+            database: defaultdb
+            owner: app
+            secret:
+              name: postgres-init
+        storage:
+          size: "{{ cnpg_storage_size }}"
+          storageClass: "{{ cnpg_storage_class }}"
+        resources:
+          requests:
+            memory: "512Mi"
+            cpu: "250m"
+          limits:
+            memory: "1Gi"
+            cpu: "500m"
+        postgresql:
+          parameters:
+            max_connections: "{{ cnpg_max_connections }}"
+            shared_buffers: "{{ cnpg_shared_buffers }}"
+
+- name: "databases | Create Postgres ExternalName service"
+  kubernetes.core.k8s:
+    state: present
+    kubeconfig: "{{ kubeconfig_path }}"
+    namespace: databases
+    definition:
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: postgres
+        namespace: databases
+      spec:
+        type: ExternalName
+        externalName: "{{ cnpg_cluster_name }}-rw.databases.svc.cluster.local"
+
+# ---------------------------------------------------------------------------
+# Phase 3: Redis
+# ---------------------------------------------------------------------------
+
+- name: "databases | Create Redis Deployment"
+  kubernetes.core.k8s:
+    state: present
+    kubeconfig: "{{ kubeconfig_path }}"
+    namespace: databases
+    definition:
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: redis
+        namespace: databases
+        labels:
+          app: redis
+      spec:
+        replicas: "{{ redis_replicas }}"
+        selector:
+          matchLabels:
+            app: redis
+        template:
+          metadata:
+            labels:
+              app: redis
+          spec:
+            containers:
+              - name: redis
+                image: "{{ redis_image }}"
+                ports:
+                  - containerPort: 6379
+                    name: redis
+                resources:
+                  requests:
+                    memory: "128Mi"
+                    cpu: "100m"
+                  limits:
+                    memory: "256Mi"
+                    cpu: "250m"
+
+- name: "databases | Create Redis Service"
+  kubernetes.core.k8s:
+    state: present
+    kubeconfig: "{{ kubeconfig_path }}"
+    namespace: databases
+    definition:
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: redis
+        namespace: databases
+        labels:
+          app: redis
+      spec:
+        type: ClusterIP
+        ports:
+          - port: 6379
+            targetPort: 6379
+            name: redis
+        selector:
+          app: redis
+
+# ---------------------------------------------------------------------------
+# Phase 4: PostgreSQL admin role + databases
+# ---------------------------------------------------------------------------
+
+- name: "databases | Wait for CNPG primary pod to be Running"
+  kubernetes.core.k8s_info:
+    api: v1
+    kind: Pod
+    namespace: databases
+    label_selectors:
+      - "cnpg.io/instanceRole=primary"
+    kubeconfig: "{{ kubeconfig_path }}"
+  register: _cnpg_primary
+  until:
+    - _cnpg_primary.resources | length > 0
+    - _cnpg_primary.resources[0].status.phase == "Running"
+  retries: 60
+  delay: 10
+
+- name: "databases | Store primary pod name"
+  ansible.builtin.set_fact:
+    _cnpg_primary_pod: "{{ _cnpg_primary.resources[0].metadata.name }}"
+
+- name: "databases | Create admin superuser role"
+  kubernetes.core.k8s_exec:
+    namespace: databases
+    pod: "{{ _cnpg_primary_pod }}"
+    command: >-
+      psql -U postgres -c
+      "CREATE ROLE admin WITH LOGIN SUPERUSER CREATEDB
+       PASSWORD '{{ cnpg_admin_password }}';"
+  register: _admin_role
+  failed_when: false
+  changed_when: "'CREATE ROLE' in (_admin_role.stdout | default(''))"
+
+# pgvector (0.8.0) встроен в образ cloudnative-pg/postgresql:17.4 —
+# достаточно включить расширение один раз. Используется для RAG-эмбеддингов.
+- name: "databases | Enable pgvector extension"
+  kubernetes.core.k8s_exec:
+    namespace: databases
+    pod: "{{ _cnpg_primary_pod }}"
+    command: "psql -U postgres -c 'CREATE EXTENSION IF NOT EXISTS vector;'"
+  register: _vector
+  failed_when: false
+  changed_when: "'CREATE EXTENSION' in (_vector.stdout | default(''))"
+
+- name: "databases | Create application databases"
+  kubernetes.core.k8s_exec:
+    namespace: databases
+    pod: "{{ _cnpg_primary_pod }}"
+    command: "psql -U postgres -c 'CREATE DATABASE {{ item }} OWNER admin;'"
+  register: _db_result
+  failed_when: false
+  changed_when: "'CREATE DATABASE' in (_db_result.stdout | default(''))"
+  loop: "{{ cnpg_databases }}"
+  loop_control:
+    label: "{{ item }}"
+
+- name: "databases | Read current database ownership"
+  kubernetes.core.k8s_exec:
+    namespace: databases
+    pod: "{{ _cnpg_primary_pod }}"
+    command: >-
+      psql -U postgres -tAc "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname='{{ item }}'"
+  register: _db_owner_state
+  failed_when: false
+  changed_when: false
+  loop: "{{ cnpg_databases }}"
+  loop_control:
+    label: "{{ item }}"
+
+# ALTER DATABASE prints its command tag on every run, so reporting `changed`
+# from stdout made this task fire on every converge. Compare the owner first
+# and only ALTER the databases that actually drifted from 'admin'.
+- name: "databases | Ensure database ownership"
+  kubernetes.core.k8s_exec:
+    namespace: databases
+    pod: "{{ _cnpg_primary_pod }}"
+    command: "psql -U postgres -c 'ALTER DATABASE {{ item }} OWNER TO admin;'"
+  register: _owner_result
+  failed_when: false
+  changed_when: "'ALTER DATABASE' in (_owner_result.stdout | default(''))"
+  when: (_db_owner_state.results[ansible_loop.index0].stdout | trim) != 'admin'
+  loop: "{{ cnpg_databases }}"
+  loop_control:
+    extended: true
+    label: "{{ item }}"

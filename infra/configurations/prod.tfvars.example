@@ -1,0 +1,117 @@
+# =============================================================================
+# EXAMPLE configuration — copy to prod.tfvars and fill in your real values.
+#
+# prod.tfvars is gitignored and is the SINGLE SOURCE OF TRUTH for the whole
+# deployment: Terraform reads it, and generate_inventory.sh propagates the
+# relevant values into the Ansible layer (infra + apps) via `terraform output`.
+#
+# Every value below is a placeholder. Replace them with your environment.
+# =============================================================================
+
+# =============================================================================
+# Proxmox credentials
+# =============================================================================
+proxmox_api_url      = "https://10.0.0.10:8006/api2/json"
+proxmox_token_id     = "root@pam!your-token-id"
+proxmox_token_secret = "your-token-secret"
+proxmox_node_name    = "pve-node"
+proxmox_bridge_name  = "vmbr0"
+proxmox_tls_insecure = true
+
+# =============================================================================
+# Networking
+# =============================================================================
+ip_address_start   = "10.0.0"
+ip_address_gateway = "10.0.0.1"
+ip_address_cidr    = "24"
+dns_servers        = "8.8.8.8 1.1.1.1"
+metallb_ip_range   = "10.0.0.160-10.0.0.180"
+
+# =============================================================================
+# VM settings
+# =============================================================================
+vm_template_name     = "ubuntu-template"
+vm_name_prefix       = "k8s-cluster"
+vm_user              = "ubuntu"
+vm_password          = "your-vm-password"
+vm_cloudinit_storage = "local"
+
+# SSH keys used for cloud-init and provisioning (relative to $HOME by default)
+ssh_public_key_path  = "~/.ssh/id_rsa.pub"
+ssh_private_key_path = "~/.ssh/id_rsa"
+
+# Where the admin kubeconfig is exported (consumed by the apps layer)
+kubeconfig_path = "~/.kube/homelab_config"
+
+# =============================================================================
+# Kubernetes
+# =============================================================================
+k8s_version          = "1.36"
+k8s_master_nodes     = 3
+k8s_worker_nodes     = 6
+k8s_storage_nodes    = 3
+k8s_pod_network_cidr = "10.244.0.0/16"
+
+# =============================================================================
+# Load Balancer (1 node)
+# =============================================================================
+load_balancer_cpu    = 2
+load_balancer_socket = 1
+load_balancer_memory = 2048
+load_balancer_disk   = 20
+load_balancer_ip     = 200
+
+# =============================================================================
+# Master nodes (3 nodes)
+# =============================================================================
+master_node_cpu      = 4
+master_node_socket   = 1
+master_node_memory   = 8192
+master_node_disk     = 40
+master_node_ip_start = 122
+
+# =============================================================================
+# Worker nodes
+# =============================================================================
+worker_node_cpu      = 4
+worker_node_socket   = 1
+worker_node_memory   = 16384
+worker_node_disk     = 80
+worker_node_ip_start = 140
+
+# =============================================================================
+# Storage nodes (3 nodes — dedicated Longhorn, tainted NoSchedule)
+# =============================================================================
+storage_node_cpu      = 4
+storage_node_socket   = 1
+storage_node_memory   = 8192
+storage_node_disk     = 250
+storage_node_ip_start = 150
+
+# =============================================================================
+# Add-on versions (used by setup-cluster.sh via null_resource)
+# =============================================================================
+cilium_version     = "v1.19.5"
+metallb_version    = "v0.16.1"
+longhorn_version   = "1.12.0"
+traefik_version    = "31.0.0"
+
+# =============================================================================
+# cert-manager / Let's Encrypt
+# =============================================================================
+cert_manager_email = "admin@example.com"
+
+# =============================================================================
+# Domain & TLS
+# =============================================================================
+domain = "example.com"
+
+# Cloudflare API token for wildcard TLS certs via cert-manager DNS-01 challenge.
+# REQUIRED if you want automatic Let's Encrypt wildcard certificates.
+# Generate at: https://dash.cloudflare.com/profile/api-tokens (Zone:DNS:Edit permission)
+# cloudflare_api_token = "your-cloudflare-api-token"
+
+# =============================================================================
+# Ansible app deployment (auto-deploy after cluster bootstrap)
+# =============================================================================
+apps_enabled = true

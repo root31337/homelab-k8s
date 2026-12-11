@@ -1,0 +1,85 @@
+---
+# =============================================================================
+# Schedule application pods on worker nodes
+#
+# The three storage nodes (4 vCPU / 8 GiB each) exist to provide Longhorn
+# PV/PVC capacity. Application workloads belong on the worker nodes
+# (12 vCPU / 24 GiB each), otherwise storage nodes end up running ~40% CPU
+# requests of unrelated pods and starve the Longhorn engines they host.
+#
+# This is a mutating policy: it injects a nodeSelector into every Pod created
+# in a non-infrastructure namespace, so the scheduler can only place it on a
+# node carrying the worker role label (set by
+# ansible/roles/k8s_apps/tasks/00-node-labels.yml).
+#
+# The excluded namespaces host DaemonSets (CNI, Longhorn, MetalLB, log and
+# metrics agents) and control-plane webhooks that must stay schedulable on
+# every node. Node-local agents have to run where the logs/metrics are: promtail
+# (loki) and fluent-bit (logging) both read /var/log/containers on the node they
+# sit on, so pinning them to the workers silently drops every log line produced
+# by pods that only exist on the storage nodes (Longhorn instance-managers, ...).
+#
+# trivy-system is excluded because it is pinned the other way round: its scan
+# jobs carry their own nodeSelector (see vars/trivy.yml) targeting the storage
+# nodes. If this namespace were mutated here as well, the injected worker
+# selector would be merged with that one and the jobs would never schedule (no
+# node carries both roles).
+#
+# Why the scanners belong on the disk-rich role: one scan job exists per
+# workload revision, up to 6 at a time, each with 1 CPU / 1 GiB limits and a
+# /tmp emptyDir holding the report (bz2+base64 before it is posted back). They
+# are the cheapest pods on the node, so when a worker hits its eviction
+# threshold they are the first victims: on 2026-12-10, 63 of 91 evicted pods
+# were trivy scan jobs on worker-3. The burst itself does not belong on a
+# 77 GiB disk that also holds 36 GiB of Longhorn replicas and every application
+# image.
+#
+# Note the precondition below only skips pods that are already bound to a node.
+# It does *not* skip DaemonSet pods: since Kubernetes 1.22 the DaemonSet
+# controller leaves spec.nodeName empty and lets the default scheduler place the
+# pod, so DaemonSet pods are mutated like any other pod.
+# =============================================================================
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: schedule-on-worker-nodes
+  annotations:
+    policies.kyverno.io/title: Schedule application pods on worker nodes
+    policies.kyverno.io/category: Scheduling
+    policies.kyverno.io/severity: medium
+    policies.kyverno.io/subject: Pod
+    policies.kyverno.io/description: >-
+      Storage nodes are dedicated to Longhorn PV/PVC capacity. Application pods
+      are pinned to nodes labelled node-role.kubernetes.io/worker.
+spec:
+  background: false
+  rules:
+    - name: add-worker-node-selector
+      match:
+        any:
+          - resources:
+              kinds:
+                - Pod
+      exclude:
+        any:
+          - resources:
+              namespaces:
+                - kube-system
+                - longhorn-system
+                - metallb-system
+                - monitoring
+                - loki
+                - logging
+                - kyverno
+                - trivy-system
+      preconditions:
+        all:
+          # Skip DaemonSet pods (and any pod already bound to a node).
+          - key: "{{ request.object.spec.nodeName || '' }}"
+            operator: Equals
+            value: ""
+      mutate:
+        patchStrategicMerge:
+          spec:
+            nodeSelector:
+              node-role.kubernetes.io/worker: ""

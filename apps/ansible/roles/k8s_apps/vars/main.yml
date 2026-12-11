@@ -1,0 +1,152 @@
+---
+# =============================================================================
+# App namespace and helm repo mapping
+# =============================================================================
+
+# Namespace for each app
+k8s_app_namespaces:
+  databases: "databases"
+  grafana: "grafana"
+  loki: "loki"
+  prometheus: "monitoring"
+  victoria_metrics: "monitoring"
+  otel_collector: "monitoring"
+  uptime_kuma: "monitoring"
+  cert_exporter: "monitoring"
+  argocd: "argocd"
+  argo_workflows: "argo-workflows"
+  awx: "awx"
+  gitlab: "gitlab"
+  gitlab_runner: "gitlab-runner"
+  jenkins: "jenkins"
+  minio: "minio"
+  nexus: "nexus"
+  harbor: "harbor"
+  docker_registry: "docker-registry"
+  vault: "vault"
+  keycloak: "keycloak"
+  kyverno: "kyverno"
+  sealed_secrets: "sealed-secrets"
+  kafka: "kafka"
+  redpanda: "kafka"
+  rabbitmq: "rabbitmq"
+  nextcloud: "nextcloud"
+
+  matrix: "matrix"
+  element: "matrix"
+  jitsi: "jitsi"
+  home_assistant: "home-assistant"
+  docuwiki: "docuwiki"
+  dashboard: "kubernetes-dashboard"
+  semaphore: "semaphore"
+  n8n: "n8n"
+  karma: "karma"
+  opensearch: "opensearch"
+  logging: "logging"
+  greenbone: "greenbone"
+  trivy: "trivy-system"
+  k8up: "k8up"
+  # openvas: "openvas"  # DEPRECATED — dead image, removed
+
+# Helm repositories
+helm_repos:
+  - name: jetstack
+    url: "https://charts.jetstack.io"
+  # bitnami — официальный репозиторий удалён (302 → Broadcom 403).
+  # Sealed Secrets и RabbitMQ теперь используют OCI:
+  #   oci://registry-1.docker.io/bitnamicharts/sealed-secrets
+  #   oci://registry-1.docker.io/bitnamicharts/rabbitmq
+  - name: grafana
+    url: "https://grafana.github.io/helm-charts"
+  - name: prometheus-community
+    url: "https://prometheus-community.github.io/helm-charts"
+  - name: gitlab
+    url: "https://charts.gitlab.io"
+  - name: jenkins
+    url: "https://charts.jenkins.io"
+  - name: opensearch
+    url: "https://opensearch-project.github.io/helm-charts"
+  - name: semaphoreui
+    url: "https://semaphoreui.github.io/charts"
+  - name: codecentric
+    url: "https://codecentric.github.io/helm-charts"
+  - name: twuni
+    url: "https://twuni.github.io/docker-registry.helm"
+  - name: nextcloud
+    url: "https://nextcloud.github.io/helm/"
+  - name: minio
+    url: "https://charts.min.io"
+  - name: vm
+    url: "https://victoriametrics.github.io/helm-charts"
+  - name: open-telemetry
+    url: "https://open-telemetry.github.io/opentelemetry-helm-charts"
+  - name: fluent
+    url: "https://fluent.github.io/helm-charts"
+  - name: uptime-kuma
+    url: "https://helm.irsigler.cloud"
+  - name: argo
+    url: "https://argoproj.github.io/argo-helm"
+  - name: kyverno
+    url: "https://kyverno.github.io/kyverno"
+  - name: kubernetes-dashboard
+    url: "https://kubernetes-retired.github.io/dashboard/"
+  - name: home-assistant
+    url: "https://pajikos.github.io/home-assistant-helm-chart"
+  - name: headlamp
+    url: "https://kubernetes-sigs.github.io/headlamp/"
+  - name: jitsi
+    url: "https://jitsi-contrib.github.io/jitsi-helm/"
+
+  - name: redpanda
+    url: "https://charts.redpanda.com"
+  - name: harbor
+    url: "https://helm.goharbor.io"
+  - name: hashicorp
+    url: "https://helm.releases.hashicorp.com"
+  - name: mesosphere
+    url: "https://mesosphere.github.io/charts/stable"
+  - name: aquasecurity
+    url: "https://aquasecurity.github.io/helm-charts"
+  - name: k8up-io
+    url: "https://k8up-io.github.io/k8up/"
+
+# Namespaces that must exist before helm installs
+required_namespaces:
+  - "databases"
+  - "grafana"
+  - "loki"
+  - "monitoring"
+  - "argocd"
+  - "argo-workflows"
+  - "awx"
+  - "gitlab"
+  - "gitlab-runner"
+  - "jenkins"
+  - "minio"
+  - "nexus"
+  - "harbor"
+  - "docker-registry"
+  - "vault"
+  - "keycloak"
+  - "kyverno"
+  - "sealed-secrets"
+  - "kafka"
+  - "rabbitmq"
+  - "matrix"
+  - "nextcloud"
+
+  - "jitsi"
+  - "home-assistant"
+  - "docuwiki"
+  - "kubernetes-dashboard"
+  - "semaphore"
+  - "n8n"
+  - "karma"
+  - "opensearch"
+  - "traefik"
+  - "cert-manager"
+  - "longhorn-system"
+  - "metallb-system"
+  - "trivy-system"
+  - "k8up"
+  # - "openvas"  # DEPRECATED — dead image, removed
