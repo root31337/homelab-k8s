@@ -5,7 +5,7 @@
 #
 # Most app configuration lives in ansible/roles/k8s_apps/defaults/main.yml
 # (enable flags, namespaces) and the vault-encrypted vars/*.yml (real secrets,
-# kept only in the local monolith repo — see the *.yml.example stubs here).
+# kept only in a local gitignored copy — see the *.yml.example stubs here).
 #
 # Environment-specific values (domain, storage_class, kubeconfig_path,
 # first_master_ip, metallb_ip_range) are NOT hardcoded: they are read from the
