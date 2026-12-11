@@ -46,7 +46,7 @@ ansible-playbook ansible/k8s_apps.yml -e "gitlab_enabled=false keycloak_enabled=
 - Зашифрованные vault-переменные (`databases`, `gitops`, `k8up`, `minio`, `monitoring`, `rabbitmq`, `registry`, `security`) — только локально. Здесь лежат `*.yml.example`-заглушки с именами ключей и `CHANGE_ME`.
 - Чтобы развернуть: создай из примера реальный файл, `ansible-vault encrypt`, передай `--vault-password-file`.
 - `vars/enduser.yml` **генерируется из `enduser.yml.j2`** на каждом прогоне — править нужно шаблон.
-- `vault-credentials.txt` (unseal key + root token) — gitignored, в дереве отсутствует. Если появился — не коммить и считай скомпрометированным.
+- `vault-credentials.txt` (unseal key + root token) — хранится только локально, в дереве отсутствует. Если появился — не коммить и считай скомпрометированным.
 
 ## Связка с infra
 

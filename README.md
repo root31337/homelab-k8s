@@ -1,6 +1,6 @@
 # homelab-k8s
 
-Домашний Kubernetes-кластер на **Proxmox VE**, целиком описанный как код: Terraform создаёт виртуальные машины, Ansible настраивает ноды и кластер, Helm/манифесты разворачивают приложения.
+Домашний Kubernetes-кластер на **Proxmox VE**, построенный по подходу **Infrastructure as Code (IaC)**: Terraform создаёт виртуальные машины, Ansible настраивает ноды и кластер, Helm/манифесты разворачивают приложения.
 
 Репозиторий разделён на два слоя, у каждого — свой вход и своя зона ответственности:
 
@@ -15,24 +15,23 @@
 
 ## Единый источник истины
 
-Реальная конфигурация хранится **только** в `infra/configurations/prod.tfvars` (в git не попадает). Оба слоя читают значения оттуда — никакого хардкода топологии в коде:
+Реальная конфигурация хранится **только** в `infra/configurations/prod.tfvars`. Оба слоя читают значения оттуда — никакого хардкода топологии в коде:
 
 ```
-infra/configurations/prod.tfvars        (gitignored — единственный источник)
+infra/configurations/prod.tfvars                (единственный источник)
               │  terraform apply
               ▼
         terraform output -json
               │  infra/generate_inventory.sh
               ▼
-infra/ansible/group_vars/all/zz_generated.yml   (gitignored)
-apps/ansible/group_vars/all/zz_generated.yml    (gitignored)
+infra/ansible/group_vars/all/zz_generated.yml
+apps/ansible/group_vars/all/zz_generated.yml
               │
               ├──▶ infra playbooks  (node_*, control_plane_*)
               └──▶ apps playbook    (k8s_apps.yml)
 ```
 
-- В git лежат только шаблоны и плейсхолдеры (`example.com`, `10.0.0.x`, `CHANGE_ME`).
-- Сгенерированные файлы перечислены в `.gitignore`; в репозитории — их `.example`-версии.
+В репозитории — только шаблоны и плейсхолдеры (`example.com`, `10.0.0.x`, `CHANGE_ME`); для сгенерированных файлов рядом лежат `.example`-версии.
 
 ---
 
@@ -83,14 +82,12 @@ ansible-playbook ansible/k8s_apps.yml -t monitoring --vault-password-file ~/.vau
 
 ---
 
-## Происхождение / Attribution
+## Происхождение
 
-Проект вырос из открытых наработок и использует их идеи и структуру:
+Репозиторий вырос из моих собственных проектов и использует их наработки:
 
-- **База и развитие** — [root31337/terraform-ansible-k8s-proxmox-homelab](https://github.com/root31337/terraform-ansible-k8s-proxmox-homelab) — исходная структура Terraform + Ansible для Kubernetes на Proxmox.
-- **Шаблон VM (cloud-init)** — [root31337/root31337-Proxmox-cloudinit-imager](https://github.com/root31337/root31337-Proxmox-cloudinit-imager) — сборка cloud-init-образа, на котором основан `vm_template_name`.
-
-Спасибо авторам за открытый код, на котором можно учиться и строить своё.
+- **[root31337/terraform-ansible-k8s-proxmox-homelab](https://github.com/root31337/terraform-ansible-k8s-proxmox-homelab)** — предыдущая версия структуры Terraform + Ansible для Kubernetes на Proxmox.
+- **[root31337/root31337-Proxmox-cloudinit-imager](https://github.com/root31337/root31337-Proxmox-cloudinit-imager)** — сборка cloud-init-образа, на котором основан `vm_template_name`.
 
 ---
 

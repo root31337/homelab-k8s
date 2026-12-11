@@ -7,7 +7,7 @@
 | Каталог / файл | Назначение |
 |---|---|
 | `*.tf` + `.terraform.lock.hcl` | Terraform → создание Proxmox VM (3 master / 6 worker / 3 storage по умолчанию) |
-| `configurations/prod.tfvars.example` | Пример конфигурации; реальный `prod.tfvars` — gitignored |
+| `configurations/prod.tfvars.example` | Пример конфигурации (из него создаётся рабочий `prod.tfvars`) |
 | `generate_inventory.sh` | Генерация Ansible-инвентаря **и** общих переменных (`zz_generated.yml`) из `terraform output` |
 | `scripts/` | Подготовка и обслуживание нод: `setup-cluster.sh`, `pve-host-prep.sh`, `pve-host-ksm.sh`, `pve-ntp-server.sh`, `fix-kubeadm.sh` |
 | `scripts/systemd/` | systemd-юниты (напр. `kubernetes-backup`) |
@@ -15,7 +15,7 @@
 | `ansible/playbooks/` | Конфигурация нод: `node_dns.yml`, `node_hosts.yml`, `node_journald.yml`, `node_ntp.yml`, `control_plane_*.yml` |
 | `ansible/inventory/inventory.tpl` | Шаблон инвентаря |
 | `ansible/group_vars/all/base.yml` | Структурные константы и плейсхолдеры |
-| `ansible/group_vars/all/zz_generated.yml.example` | Пример сгенерированных переменных (реальный файл — gitignored) |
+| `ansible/group_vars/all/zz_generated.yml.example` | Пример сгенерированных переменных |
 | `assets/` | `joinExtractor.py` (join-токены), `metallb-config.yaml` |
 
 ## Быстрый старт
@@ -34,7 +34,7 @@ terraform apply -var-file=configurations/prod.tfvars
 
 ## Переменные
 
-- **Источник истины** — `configurations/prod.tfvars` (не в git; шаблон — `prod.tfvars.example`).
+- **Источник истины** — `configurations/prod.tfvars` (шаблон — `prod.tfvars.example`).
 - Terraform отдаёт значения через `outputs.tf` (`domain`, `dns_servers`, `metallb_ip_range`, `kubeconfig_path`, `first_master_ip`, версии…).
 - `generate_inventory.sh` превращает их в `ansible/group_vars/all/zz_generated.yml` для **обоих** слоёв.
 - `group_vars/all/base.yml` содержит только структурные константы и безопасные плейсхолдеры, которые перекрываются сгенерированным файлом.
