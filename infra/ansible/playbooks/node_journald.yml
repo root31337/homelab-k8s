@@ -19,12 +19,6 @@
 # Usage (from the ansible/ directory):
 #   ansible-playbook playbooks/node_journald.yml
 #   ansible-playbook playbooks/node_journald.yml -l k8s_worker
-#
-# NOTE (2026-12-10): the inventory points at /tmp/ansible_ssh_key_28532, which
-# no longer exists, so this playbook could not be executed against the nodes.
-# The same drop-in was written through a privileged hostPath pod, so the nodes
-# are configured; re-running this playbook once the SSH key is restored will
-# report changed=0 and keep the state under IaC.
 # =============================================================================
 
 - name: Cap the systemd journal size

@@ -2,26 +2,19 @@
 # =============================================================================
 # Upstream DNS for the cluster nodes
 #
-# After the ISP change the nodes get 8.8.8.8/143 from DHCP, and that
-# resolver answers nothing for a lot of external names:
+# A router-provided (DHCP) resolver is often incomplete: it can answer nothing
+# for registry and NTP hostnames such as ghcr.io, quay.io, docker.io or
+# ntp.ubuntu.com, even though those hosts are reachable by IP. The symptom is
+# not a network failure but name resolution — image pulls fail, timesyncd times
+# out, and scan jobs die with "lookup ghcr.io ... server misbehaving".
 #
-#   ghcr.io, quay.io, docker.io, ntp.ubuntu.com, api.telegram.org -> empty
+# systemd-resolved is the stub at 127.0.0.53, so the fix is a drop-in that
+# points nodes at public resolvers (see `upstream_dns` below).
 #
-# Everything is actually reachable by IP (ghcr.io 140.82.121.33:443 answers
-# 401, UDP/123 reaches ntp.ubuntu.com), so only name resolution is broken.
-# That single fact explained:
-#
-#   * every image pull failing (ghcr.io / quay.io / dockerhub mirror)
-#   * systemd-timesyncd: "Timed out waiting for reply from ntp.ubuntu.com"
-#   * trivy scan jobs dying with "lookup ghcr.io ... server misbehaving"
-#
-# systemd-resolved is the stub at 127.0.0.53, so the fix is a drop-in.
-#
-# SAFE FOR INTERNAL NAMES: /etc/hosts on every node already pins all
-# *.example.com hosts to 10.0.0.160 (Traefik LB), and containerd reaches
-# Harbor through certs.d/harbor.example.com/hosts.toml ->
-# http://10.0.0.162:5000, not via DNS. So public resolvers only take over
-# names that were unresolvable before.
+# SAFE FOR INTERNAL NAMES: /etc/hosts on every node pins the internal ingress
+# hosts to the load-balancer address, and containerd reaches the registry
+# through certs.d/<registry>/hosts.toml rather than DNS. So public resolvers
+# only take over names that were unresolvable before.
 #
 # Usage (from the ansible/ directory):
 #   ansible-playbook playbooks/node_dns.yml --vault-password-file ~/.vault-password \

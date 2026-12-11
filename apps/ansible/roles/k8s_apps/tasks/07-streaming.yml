@@ -237,10 +237,9 @@
           - hosts:
               - "{{ redpanda_host }}"
             secretName: "{{ redpanda_tls_secret }}"
-      # Mirror redpandadata/console through Harbor: docker.redpanda.com rate
-      # limits this network (TOOMANYREQUESTS on pull), so pointing the chart at
-      # upstream is fragile for recreates and trivy image pulls. Image mirrored
-      # once (2026-12-10) to harbor.example.com/library/redpandadata-console:v3.9.0.
+      # Mirror redpandadata/console through the local registry: docker.redpanda.com
+      # rate limits this network (TOOMANYREQUESTS on pull), so pointing the chart
+      # at upstream is fragile for recreates and trivy image pulls.
       image:
         registry: "{{ redpanda_image_registry }}"
         repository: "{{ redpanda_image_repository }}"
